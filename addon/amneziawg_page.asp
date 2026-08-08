@@ -104,24 +104,85 @@
 .awg-chip-remove { cursor:pointer; color:#e77; font-weight:bold; line-height:1; }
 .awg-chip-remove:hover { color:#f00; }
 .awg-taglist-error { color:#f66; font-size:11px; margin-top:4px; }
+
+.awg-modal-overlay {
+    display: none;
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(0,0,0,0.65);
+    z-index: 10000;
+    align-items: center;
+    justify-content: center;
+}
+.awg-modal-box {
+    background: #2f3a3e;
+    border: 1px solid #55666b;
+    border-radius: 6px;
+    padding: 24px 28px;
+    width: 380px;
+    max-width: 90%;
+    text-align: center;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+}
+.awg-modal-spinner {
+    width: 36px; height: 36px;
+    margin: 0 auto 14px;
+    border: 4px solid #55666b;
+    border-top-color: #93E7FF;
+    border-radius: 50%;
+    animation: awg-spin 0.9s linear infinite;
+}
+@keyframes awg-spin { to { transform: rotate(360deg); } }
+.awg-modal-title { font-size: 15px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; color: #fff; }
+.awg-modal-msg { font-size: 12px; color: #ccc; margin-bottom: 10px; }
+.awg-modal-log {
+    display: none;
+    font-family: "Courier New", "Lucida Console", monospace;
+    font-size: 10px;
+    color: #93E7FF;
+    background: #1e2528;
+    border: 1px solid #444;
+    border-radius: 3px;
+    padding: 6px 8px;
+    max-height: 100px;
+    overflow-y: auto;
+    text-align: left;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+}
 </style>
 <script>
 var custom_settings = <% get_custom_settings(); %>;
 var statusTimer = null;
-var geoSiteList = [];
+// Mirrors GEOSITE_SERVICES in amneziawg.sh -- kept as a static list (like
+// geoIpList below) instead of fetched from the router, so the suggestions
+// menu works before the first geo-list download too (the fetched
+// domain_categories.htm only exists after download_all_geo() has run once).
+var geoSiteList = ['anime','block','cloudflare','cloudfront','digitalocean','discord','geoblock','google_ai','google_meet','google_play','hdrezka','hetzner','hodca','meta','news','ovh','porn','roblox','ru_inside','ru_outside','telegram','tiktok','twitter','ua_inside','youtube'];
 var geoIpList = ['cloudflare','cloudfront','digitalocean','discord','google_meet','hetzner','meta','ovh','roblox','telegram','twitter'];
 function escHtml(s){
     return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
-function loadGeoSiteCategories(){
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', '/user/domain_categories.htm?_=' + Date.now(), true);
-    xhr.onload = function(){
-        if(xhr.status === 200 && xhr.responseText.length > 0){
-            geoSiteList = xhr.responseText.trim().split('\n').filter(function(s){ return s; });
-        }
-    };
-    xhr.send();
+
+function showProgressDialog(title, msg){
+    document.getElementById('awgProgressTitle').textContent = title;
+    document.getElementById('awgProgressMsg').textContent = msg || '';
+    var log = document.getElementById('awgProgressLog');
+    log.style.display = 'none';
+    log.textContent = '';
+    document.getElementById('awgProgressModal').style.display = 'flex';
+}
+function updateProgressDialog(msg, logText){
+    if(msg) document.getElementById('awgProgressMsg').textContent = msg;
+    if(logText){
+        var log = document.getElementById('awgProgressLog');
+        log.textContent = logText;
+        log.style.display = 'block';
+        log.scrollTop = log.scrollHeight;
+    }
+}
+function hideProgressDialog(){
+    document.getElementById('awgProgressModal').style.display = 'none';
 }
 
 function initial(){
@@ -129,7 +190,6 @@ function initial(){
     loadSettings();
     refreshStatus();
     statusTimer = setInterval(refreshStatus, 5000);
-    loadGeoSiteCategories();
     initTagList('awg_geoip_services', {placeholder: 'Например: telegram', suggestions: function(){ return geoIpList; }});
     initTagList('awg_geosite_services', {placeholder: 'Например: youtube', suggestions: function(){ return geoSiteList; }});
     initTagList('geo_custom_domains', {placeholder: 'example.com'});
@@ -182,6 +242,8 @@ function doUpdate(){
     badge.innerHTML = '&#9679; Обновление...';
     if(statusTimer){ clearInterval(statusTimer); statusTimer = null; }
 
+    showProgressDialog('Обновление AmneziaWG', 'Останавливаем туннель и устанавливаем новую версию...');
+
     document.form.action_script.value = "start_awgdoupdate";
     document.form.submit();
 
@@ -196,16 +258,18 @@ function doUpdate(){
             xhr.onload = function(){
                 try {
                     var s = JSON.parse(xhr.responseText);
+                    if(s.log) updateProgressDialog(null, s.log);
                     // Обновление завершено, когда VPN остановлен (do_update его останавливает)
                     if(!s.running || attempts >= 120){
                         clearInterval(poll);
+                        hideProgressDialog();
                         location.reload();
                     }
                 } catch(e){
-                    if(attempts >= 120){ clearInterval(poll); location.reload(); }
+                    if(attempts >= 120){ clearInterval(poll); hideProgressDialog(); location.reload(); }
                 }
             };
-            xhr.onerror = function(){ if(attempts >= 120){ clearInterval(poll); location.reload(); } };
+            xhr.onerror = function(){ if(attempts >= 120){ clearInterval(poll); hideProgressDialog(); location.reload(); } };
             xhr.send();
         }, 2000);
     }, 5000);
@@ -326,7 +390,32 @@ function saveSettings(){
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
     document.form.action_script.value = "start_awgsaveconf";
     document.form.submit();
-    setTimeout(function(){ location.reload(); }, 15000);
+
+    showProgressDialog('Сохранение конфигурации', 'Сохраняем настройки и перезапускаем туннель...');
+
+    var attempts = 0;
+    var poll = setInterval(function(){
+        attempts++;
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
+        xhr.timeout = 3000;
+        xhr.onload = function(){
+            try {
+                var s = JSON.parse(xhr.responseText);
+                if(s.log) updateProgressDialog(null, s.log);
+                var done = /Config saved/.test(s.log || '');
+                if(done || attempts >= 30){
+                    clearInterval(poll);
+                    hideProgressDialog();
+                    location.reload();
+                }
+            } catch(e){
+                if(attempts >= 30){ clearInterval(poll); hideProgressDialog(); location.reload(); }
+            }
+        };
+        xhr.onerror = function(){ if(attempts >= 30){ clearInterval(poll); hideProgressDialog(); location.reload(); } };
+        xhr.send();
+    }, 1000);
 }
 
 // === Маршрутизация: по устройствам с индивидуальными политиками ===
@@ -340,18 +429,20 @@ function loadClients(){
     for(var i = 0; i < entries.length; i++){
         if(!entries[i]) continue;
         var parts = entries[i].split(',');
-        addClientRow(parts[0] || '', parts[1] || '', parts[2] || 'vpn_all');
+        addClientRow(parts[0] || '', parts[1] || '', parts[2] || 'vpn_all', parts[3] || '');
     }
     updateGeoVisibility();
 }
 
-function addClientRow(ip, name, policy){
+function addClientRow(ip, name, policy, mac){
     var tbody = document.getElementById('awg_client_rows');
     var tr = document.createElement('tr');
     policy = policy || 'vpn_all';
+    mac = mac || '';
     tr.innerHTML =
-        '<td><input type="text" class="client_ip input_25_table" value="' + escHtml(ip) + '" placeholder="192.168.1.100"></td>' +
-        '<td><input type="text" class="client_name input_25_table" value="' + escHtml(name) + '" placeholder="iPhone, PS5, TV..."></td>' +
+        '<td><input type="text" class="client_ip input_20_table" value="' + escHtml(ip) + '" placeholder="192.168.1.100"></td>' +
+        '<td><input type="text" class="client_mac input_20_table" value="' + escHtml(mac) + '" placeholder="AA:BB:CC:DD:EE:FF" style="font-size:11px;"></td>' +
+        '<td><input type="text" class="client_name input_20_table" value="' + escHtml(name) + '" placeholder="iPhone, PS5, TV..."></td>' +
         '<td><select class="client_policy input_option" onchange="updateGeoVisibility();" style="width:100%;">' +
             '<option value="vpn_all"' + (policy==='vpn_all'?' selected':'') + '>VPN (всё)</option>' +
             '<option value="vpn_geo"' + (policy==='vpn_geo'?' selected':'') + '>VPN (гео)</option>' +
@@ -367,9 +458,13 @@ function serializeClients(){
     var parts = [];
     for(var i = 0; i < rows.length; i++){
         var ip = rows[i].querySelector('.client_ip').value.trim();
+        var mac = rows[i].querySelector('.client_mac').value.trim();
         var name = rows[i].querySelector('.client_name').value.trim();
         var policy = rows[i].querySelector('.client_policy').value;
-        if(ip) parts.push(ip + ',' + name.replace(/[,;]/g, ' ') + ',' + policy);
+        // MAC привязывает правило к устройству независимо от того, какой IP
+        // ему выдаст DHCP при следующей аренде -- см. amneziawg.sh setup_firewall(),
+        // при наличии mac матчинг идёт по -m mac, а не по IP.
+        if(ip) parts.push(ip + ',' + name.replace(/[,;]/g, ' ') + ',' + policy + ',' + mac);
     }
     return parts.join(';');
 }
@@ -428,6 +523,7 @@ function updateGeoLists(){
     if(!confirm(msg)) return;
     var log = document.getElementById('awg_log');
     if(log) log.textContent = 'Загрузка гео-списков... Подождите.';
+    showProgressDialog('Обновление гео-списков', 'Скачиваем списки GeoIP/GeoSite, это может занять 1-2 минуты...');
     document.form.action_script.value = "start_awgupdategeo";
     document.form.submit();
     if(btn) btn.disabled = true;
@@ -446,17 +542,19 @@ function updateGeoLists(){
             try {
                 var s = JSON.parse(xhr.responseText);
                 if(s.log && log) log.textContent = s.log;
+                if(s.log) updateProgressDialog(null, s.log);
                 var done = /Geo databases updated/.test(s.log || '');
                 if(done || attempts >= 90){
                     clearInterval(poll);
+                    hideProgressDialog();
                     if(btn) btn.disabled = false;
                     location.reload();
                 }
             } catch(e){
-                if(attempts >= 90){ clearInterval(poll); if(btn) btn.disabled = false; location.reload(); }
+                if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); if(btn) btn.disabled = false; location.reload(); }
             }
         };
-        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); if(btn) btn.disabled = false; location.reload(); } };
+        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); if(btn) btn.disabled = false; location.reload(); } };
         xhr.send();
     }, 2000);
 }
@@ -473,8 +571,12 @@ function fetchDhcpClients(){
                 for(var key in cl){
                     if(!cl.hasOwnProperty(key)) continue;
                     var c = cl[key];
-                    if(c && typeof c === 'object' && c.ip){
-                        lines.push({ip: c.ip, name: c.name || c.nickName || key});
+                    // Merlin keys get_clientlist() by MAC and marks currently-connected
+                    // devices with isOnline -- skip stale entries for devices that
+                    // haven't been seen on the LAN in a while, otherwise the picker
+                    // fills up with long-gone clients.
+                    if(c && typeof c === 'object' && c.ip && String(c.isOnline) === '1'){
+                        lines.push({ip: c.ip, name: c.name || c.nickName || key, mac: key});
                     }
                 }
                 if(lines.length > 0){
@@ -508,7 +610,7 @@ function fetchDhcpLeases(){
                 for(var i = 0; i < rawLines.length; i++){
                     var parts = rawLines[i].trim().split(/\s+/);
                     if(parts.length >= 4 && parts[2].match(/^\d+\.\d+\.\d+\.\d+$/)){
-                        lines.push({ip: parts[2], name: parts[3] === '*' ? parts[1] : parts[3]});
+                        lines.push({ip: parts[2], name: parts[3] === '*' ? parts[1] : parts[3], mac: parts[1]});
                     }
                 }
             }
@@ -542,7 +644,7 @@ function showClientPicker(clients){
         var num = parseInt(v);
         if(!isNaN(num) && num >= 1 && num <= clients.length){
             var c = clients[num - 1];
-            addClientRow(c.ip, c.name, 'vpn_all');
+            addClientRow(c.ip, c.name, 'vpn_all', c.mac);
         } else if(v.match(/^\d+\.\d+\.\d+\.\d+$/)){
             addClientRow(v, '', 'vpn_all');
         }
@@ -564,6 +666,7 @@ function awgAction(action){
     document.form.submit();
     var badge = document.getElementById('awg_badge');
     var isStop = action.indexOf('stop') !== -1;
+    var isRestart = action.indexOf('restart') !== -1;
     var expect = !isStop;
 
     // Останавливаем периодическое обновление статуса на время выполнения действия
@@ -576,6 +679,16 @@ function awgAction(action){
     badge.className = 'awg-status connecting';
     badge.innerHTML = isStop ? '&#9679; Остановка...' : '&#9679; Подключение...';
 
+    var dlgTitle = isStop ? 'Остановка AmneziaWG' : (isRestart ? 'Перезапуск AmneziaWG' : 'Запуск AmneziaWG');
+    var dlgMsg = isStop ? 'Останавливаем туннель...' : (isRestart ? 'Перезапускаем туннель...' : 'Поднимаем туннель...');
+    showProgressDialog(dlgTitle, dlgMsg);
+
+    function reenableButtons(){
+        document.getElementById('btn_start').disabled = false;
+        document.getElementById('btn_stop').disabled = false;
+        document.getElementById('btn_restart').disabled = false;
+    }
+
     // Опрашиваем, пока статус не станет окончательным
     var attempts = 0;
     var poll = setInterval(function(){
@@ -586,22 +699,22 @@ function awgAction(action){
         xhr.onload = function(){
             try {
                 var s = JSON.parse(xhr.responseText);
+                if(s.log) updateProgressDialog(null, s.log);
                 // Для запуска: ждём running === true и наличия публичного ключа (полная готовность)
                 // Для остановки: ждём running === false
                 var ready = (s.running === expect);
                 if(ready || attempts >= 90){
                     clearInterval(poll);
+                    hideProgressDialog();
                     updateStatusUI(s);
                     statusTimer = setInterval(refreshStatus, 5000);
-                    document.getElementById('btn_start').disabled = false;
-                    document.getElementById('btn_stop').disabled = false;
-                    document.getElementById('btn_restart').disabled = false;
+                    reenableButtons();
                 }
             } catch(e){
-                if(attempts >= 90){ clearInterval(poll); refreshStatus(); document.getElementById('btn_start').disabled = false; document.getElementById('btn_stop').disabled = false; document.getElementById('btn_restart').disabled = false; }
+                if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); refreshStatus(); reenableButtons(); }
             }
         };
-        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); refreshStatus(); document.getElementById('btn_start').disabled = false; document.getElementById('btn_stop').disabled = false; document.getElementById('btn_restart').disabled = false; } };
+        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); refreshStatus(); reenableButtons(); } };
         xhr.send();
     }, 2000);
 }
@@ -1220,12 +1333,18 @@ function initTagList(fieldId, opts){
                 </table>
 
                 <div class="awg-section">Правила устройств</div>
+                <div style="color:#888; font-size:11px; margin-bottom:6px;">
+                    Устройства, добавленные из списка DHCP, привязываются по MAC-адресу -- правило
+                    продолжит работать, даже если DHCP выдаст устройству другой IP. Вручную введённые
+                    IP без MAC остаются привязаны к IP и могут "потеряться" при смене адреса.
+                </div>
                 <table width="100%" border="0" cellpadding="4" cellspacing="0" class="FormTable_table" id="awg_client_table">
                 <thead><tr>
-                    <td width="25%">IP-адрес</td>
-                    <td width="25%">Название устройства</td>
-                    <td width="30%">Политика</td>
-                    <td width="20%">Действие</td>
+                    <td width="18%">IP-адрес</td>
+                    <td width="20%">MAC-адрес</td>
+                    <td width="20%">Название устройства</td>
+                    <td width="27%">Политика</td>
+                    <td width="15%">Действие</td>
                 </tr></thead>
                 <tbody id="awg_client_rows">
                 </tbody>
@@ -1315,5 +1434,15 @@ function initTagList(fieldId, opts){
 </form>
 
 <div id="footer"></div>
+
+<div id="awgProgressModal" class="awg-modal-overlay">
+    <div class="awg-modal-box">
+        <div class="awg-modal-spinner"></div>
+        <div class="awg-modal-title" id="awgProgressTitle">Выполняется...</div>
+        <div class="awg-modal-msg" id="awgProgressMsg"></div>
+        <div class="awg-modal-log" id="awgProgressLog"></div>
+    </div>
+</div>
+
 </body>
 </html>

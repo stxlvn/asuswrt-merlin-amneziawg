@@ -4,7 +4,7 @@
 # Userspace amneziawg-go, per-device policy routing, GeoIP/GeoSite
 # =============================================================
 
-AWG_VERSION="1.5.5"
+AWG_VERSION="1.5.6"
 ADDON_DIR="/jffs/addons/amneziawg"
 AWG_DIR="/opt/amneziawg"
 CONF="$AWG_DIR/awg0.conf"
@@ -402,8 +402,6 @@ download_all_geo(){
         update_status
         sleep 2
     done
-    echo "$GEOSITE_SERVICES" | tr ' ' '\n' | sort > "$GEO_DIR/domain_categories.txt"
-    cp "$GEO_DIR/domain_categories.txt" /www/user/domain_categories.htm 2>/dev/null
     log_msg "GeoSite: $gs_ok/$gs_total service lists downloaded"
 
     # Save timestamp
@@ -1437,8 +1435,6 @@ do_install_page(){
     [ ! -f /jffs/scripts/services-start ] && echo "#!/bin/sh" > /jffs/scripts/services-start && chmod +x /jffs/scripts/services-start
     grep -q "amneziawg" /jffs/scripts/services-start || echo "/jffs/addons/amneziawg/amneziawg.sh mount_ui &" >> /jffs/scripts/services-start
 
-    [ -f "$GEO_DIR/domain_categories.txt" ] && cp "$GEO_DIR/domain_categories.txt" /www/user/domain_categories.htm 2>/dev/null
-
     log_msg "Page installed: $am_webui_page"
     echo "Installed. Access: VPN > AmneziaWG"
 }
@@ -1455,7 +1451,6 @@ do_mount_ui(){
         mount_menu_tree "$am_webui_page"
     fi
 
-    [ -f "$GEO_DIR/domain_categories.txt" ] && cp "$GEO_DIR/domain_categories.txt" /www/user/domain_categories.htm 2>/dev/null
     update_status
 
     if [ "$(get_setting awg_autostart)" = "1" ]; then
