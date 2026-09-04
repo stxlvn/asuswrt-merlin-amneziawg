@@ -155,7 +155,7 @@ anime,block,geoblock,hodca,news,porn
 ### Необходимо
 
 - Docker Desktop
-- Go 1.24+ (для amneziawg-go)
+- Go 1.25+ (для amneziawg-go)
 - GNU tar (`brew install gnu-tar` на macOS)
 
 ### Сборка amneziawg-go (userspace-демон)

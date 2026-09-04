@@ -149,7 +149,7 @@ Requires devices to use the router as DNS server. For iPhones: **Settings > Wi-F
 ### Prerequisites
 
 - Docker Desktop
-- Go 1.24+ (for amneziawg-go)
+- Go 1.25+ (for amneziawg-go)
 - GNU tar (`brew install gnu-tar` on macOS)
 
 ### Build amneziawg-go (userspace daemon)

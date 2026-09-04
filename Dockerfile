@@ -74,7 +74,7 @@ RUN cd ${KERNEL_SRC} && \
 # =============================================================
 # 4. Build AmneziaWG kernel module (amneziawg.ko)
 # =============================================================
-RUN git clone --depth 1 --branch v1.0.20260322 \
+RUN git clone --depth 1 --branch v3.1.20260828 \
         https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git
 
 # Build out-of-tree module against Merlin kernel
@@ -90,7 +90,7 @@ RUN cd amneziawg-linux-kernel-module/src && \
 # =============================================================
 # 5. Build AmneziaWG tools (awg — аналог wg)
 # =============================================================
-RUN git clone --depth 1 --branch v3.0.20260805 \
+RUN git clone --depth 1 --branch v3.1.20260812 \
         https://github.com/amnezia-vpn/amneziawg-tools.git
 
 RUN cd amneziawg-tools/src && \
