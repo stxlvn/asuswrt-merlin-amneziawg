@@ -29,10 +29,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: busybox userland
         if: matrix.shell == 'busybox'
+        # Not busybox-static: Ubuntu builds that one as a "standalone shell"
+        # whose ash runs its own applets (ip, sleep, id...) instead of
+        # searching PATH, which bypasses every test stub. The router's ash
+        # searches PATH like this one does.
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static
+          sudo apt-get update -qq && sudo apt-get install -y -qq busybox
           mkdir -p "$RUNNER_TEMP/bb"
-          busybox --install -s "$RUNNER_TEMP/bb"
+          bb=$(command -v busybox)
+          for a in $(busybox --list); do ln -sf "$bb" "$RUNNER_TEMP/bb/$a"; done
+          echo 'if command -v sleep | grep -q "^/"; then echo "PATH lookup OK"; fi' | busybox sh
           echo "$RUNNER_TEMP/bb" >> "$GITHUB_PATH"
           echo "AWG_TEST_SHELL=busybox sh" >> "$GITHUB_ENV"
       - name: dash
