@@ -77,10 +77,25 @@ fetch(){ # fetch <url> <out>
         -A "amneziawg-merlin-installer" -o "$2" "$1"
 }
 
+# Merlin's ash has no working `command -v` (nor `id`): find programs by
+# scanning PATH ourselves.
+have(){
+    _hv_ifs=$IFS
+    IFS=:
+    for _hv_d in $PATH; do
+        if [ -n "$_hv_d" ] && [ -f "$_hv_d/$1" ] && [ -x "$_hv_d/$1" ]; then
+            IFS=$_hv_ifs
+            return 0
+        fi
+    done
+    IFS=$_hv_ifs
+    return 1
+}
+
 sha256_of(){
-    if command -v sha256sum >/dev/null 2>&1; then
+    if have sha256sum; then
         sha256sum "$1" | cut -d' ' -f1
-    elif command -v openssl >/dev/null 2>&1; then
+    elif have openssl; then
         openssl dgst -sha256 -r "$1" | cut -d' ' -f1
     else
         return 1
@@ -112,7 +127,7 @@ preflight(){
         say "Enabling 'JFFS custom scripts and configs' (needed for the web UI and autostart)..."
         nvram set jffs2_scripts=1 && nvram commit
     fi
-    command -v curl >/dev/null 2>&1 || die "curl not found"
+    have curl || die "curl not found in PATH ($PATH)"
 }
 
 detect_arch(){

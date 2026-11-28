@@ -53,6 +53,7 @@ amneziawg-go v3.1.20261116+ rejects Jmin > Jmax.
 ```bash
 python3 tests/test_backend.py    # amneziawg.sh against tests/sim.py (stateful iptables/ipset/ip/awg/cru stubs)
 python3 tests/test_installer.py  # install.sh against stubbed opkg/curl/nvram (no network)
+python3 tests/check_portability.py # constructs Merlin's ash lacks (command -v, id, ...)
 python3 tests/check_page.py      # node --check on the page's inline JS
 node tests/page_logic.js         # page logic under a DOM stub (import, save, I1-I5 migration)
 AWG_TEST_SHELL="busybox sh" python3 tests/test_backend.py   # closest to the router
