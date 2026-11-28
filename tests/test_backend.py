@@ -288,6 +288,22 @@ class TestConfig(Base):
             r = self.router(dict(BASE, **extra))
             self.assertEqual(r.fn("gen_config").returncode, 1, extra)
 
+    def test_persistent_keepalive_forms(self):
+        # awg 3.x parses PersistentKeepalive as a uint16 "lo-hi" range; seen on a
+        # real RT-AX58U config: "25-35" (2.0.0 rejected it and refused to save)
+        for val, line in (("25-35", "PersistentKeepalive = 25-35"), ("25", "PersistentKeepalive = 25"),
+                          (" 10 - 20 ", "PersistentKeepalive = 10-20")):
+            r = self.router(dict(BASE, awg_peer_keepalive=val))
+            self.assertEqual(r.fn("gen_config").returncode, 0, r.log())
+            self.assertIn(line + "\n", r.conf())
+        for val in ("off", "OFF", "0"):
+            r = self.router(dict(BASE, awg_peer_keepalive=val))
+            self.assertEqual(r.fn("gen_config").returncode, 0, val)
+            self.assertNotIn("PersistentKeepalive", r.conf())
+        for bad in ("35-25", "70000", "x", "1-70000"):
+            r = self.router(dict(BASE, awg_peer_keepalive=bad))
+            self.assertEqual(r.fn("gen_config").returncode, 1, bad)
+
     def test_legacy_initdata_blob(self):
         blob = b64("I1 = <b 0x01>\nI2 = <r 8>\r\nI3 = <c>\n")
         r = self.router(dict(BASE, awg_initdata=blob))
@@ -579,14 +595,19 @@ class TestInstall(Base):
         self.assertIn('awg*) /jffs/addons/amneziawg/amneziawg.sh service_event "$1" "$2" &', se)
         for h in ("wan-event", "firewall-start", "services-start"):
             self.assertEqual(r.read(os.path.join(r.p["JFFS_SCRIPTS"], h)).count("amneziawg.sh"), 1, h)
-        menu = r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js"))
-        self.assertIn("OtherAddon", menu)              # other addons' tabs survive
-        self.assertEqual(menu.count('tabName: "AmneziaWG"'), 1)
-        self.assertIn('{url: "user3.asp", tabName: "AmneziaWG"}', menu)
+        # What the web server serves is the content bind-mounted LAST, not the
+        # current /tmp/menuTree.js (2.0.0 edited it after mounting: tab missing
+        # in the UI on a real RT-AX58U).
+        served = os.path.join(r.sim, "served_menuTree.js")
+        for menu in (r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js")), r.read(served)):
+            self.assertIn("OtherAddon", menu)              # other addons' tabs survive
+            self.assertEqual(menu.count('tabName: "AmneziaWG"'), 1)
+            self.assertIn('{url: "user3.asp", tabName: "AmneziaWG"}', menu)
         self.assertTrue(os.path.exists(os.path.join(r.p["WWW_DIR"], "user3.asp")))
         r.run("uninstall")
         self.assertNotIn("amneziawg.sh", r.read(os.path.join(r.p["JFFS_SCRIPTS"], "service-event")))
         self.assertNotIn("AmneziaWG", r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js")))
+        self.assertNotIn("AmneziaWG", r.read(served))
         self.assertFalse(os.path.exists(r.p["ADDON_DIR"]))
 
 

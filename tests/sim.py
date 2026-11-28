@@ -363,15 +363,28 @@ def main():
     with open(CALLS, "a", encoding="utf-8") as f:
         f.write(name + " " + " ".join(args) + "\n")
 
-    if name in ("logger", "sleep", "modprobe", "rmmod", "umount", "conntrack", "nslookup"):
+    if name in ("logger", "sleep", "modprobe", "rmmod", "conntrack", "nslookup"):
         return 0
     if name == "lsmod":
         return 0
     if name == "mknod":
         open(args[0], "a").close()
         return 0
+    # A bind mount serves the inode it was made with: snapshot the source at
+    # mount time, so editing the source afterwards (sed -i = new inode) is not
+    # visible until umount + mount -- exactly like on the router.
     if name == "mount":
+        if args[:2] == ["-o", "bind"]:
+            served = os.path.join(SIM, "served_" + os.path.basename(args[3]))
+            with open(args[2], "rb") as fi, open(served, "wb") as fo:
+                fo.write(fi.read())
         return 0
+    if name == "umount":
+        served = os.path.join(SIM, "served_" + os.path.basename(args[0]))
+        if os.path.exists(served):
+            os.remove(served)
+            return 0
+        return 1
     if name == "service":
         return 0
     if name == "killall":

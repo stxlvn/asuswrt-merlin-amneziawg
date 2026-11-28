@@ -8,7 +8,7 @@
 # to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="2.0.0"
+AWG_VERSION="2.0.1"
 REPO="stxlvn/asuswrt-merlin-amneziawg"
 
 : "${ADDON_DIR:=/jffs/addons/amneziawg}"
@@ -412,7 +412,11 @@ gen_config(){
         log_msg "ERROR: invalid listen port: $_listen"
         return 1
     fi
-    [ -z "$_keepalive" ] || is_uint "$_keepalive" 65535 || { log_msg "ERROR: invalid PersistentKeepalive: $_keepalive"; return 1; }
+    # awg 3.x: seconds or a "lo-hi" range (uint16); "off" is no longer
+    # accepted by awg, so treat it as "no keepalive" and leave the line out.
+    _keepalive=$(printf '%s' "$_keepalive" | tr -d ' \r')
+    case "$_keepalive" in [Oo][Ff][Ff]) _keepalive="" ;; esac
+    [ -z "$_keepalive" ] || is_range "$_keepalive" 65535 || { log_msg "ERROR: invalid PersistentKeepalive: $_keepalive (seconds or min-max)"; return 1; }
     if [ -n "$_mtu" ] && { ! is_uint "$_mtu" 9000 || [ "$_mtu" -lt 576 ]; }; then
         log_msg "ERROR: invalid MTU: $_mtu (576-9000)"
         return 1
@@ -1652,17 +1656,21 @@ helper_load(){
 # every addon sed-patch the same bind-mounted copy; unmounting it (as older
 # versions did) dropped the tabs of every other installed addon.
 menu_tree_patch(){ # menu_tree_patch <userN.asp>|""
-    if [ ! -f "$MENU_TREE_TMP" ] || ! grep -q " $MENU_TREE " "$SYS_ROOT/proc/mounts" 2>/dev/null; then
-        [ -f "$MENU_TREE_TMP" ] || cp "$MENU_TREE" "$MENU_TREE_TMP" || return 1
-        mount -o bind "$MENU_TREE_TMP" "$MENU_TREE"
-    fi
+    [ -f "$MENU_TREE_TMP" ] || cp "$MENU_TREE" "$MENU_TREE_TMP" || return 1
     sed -i '/tabName: "AmneziaWG"/d' "$MENU_TREE_TMP"
-    [ -n "$1" ] || return 0
-    if grep -q 'url: "Advanced_VPN_OpenVPN.asp"' "$MENU_TREE_TMP"; then
-        sed -i "/url: \"Advanced_VPN_OpenVPN.asp\"/a {url: \"$1\", tabName: \"AmneziaWG\"}," "$MENU_TREE_TMP"
-    else
-        log_msg "WARNING: menuTree.js anchor not found, the AmneziaWG tab may not appear"
+    if [ -n "$1" ]; then
+        if grep -q 'url: "Advanced_VPN_OpenVPN.asp"' "$MENU_TREE_TMP"; then
+            sed -i "/url: \"Advanced_VPN_OpenVPN.asp\"/a {url: \"$1\", tabName: \"AmneziaWG\"}," "$MENU_TREE_TMP"
+        else
+            log_msg "WARNING: menuTree.js anchor not found, the AmneziaWG tab may not appear"
+        fi
     fi
+    # sed -i writes a NEW file (new inode), and a bind mount stays on the
+    # inode it was made with: without this remount the web server keeps
+    # serving the old copy (2.0.0 bug: tab present in /tmp/menuTree.js but
+    # missing in the UI). Same umount+mount as the Merlin addon API example.
+    umount "$MENU_TREE" 2>/dev/null
+    mount -o bind "$MENU_TREE_TMP" "$MENU_TREE"
 }
 
 page_slots_remove(){

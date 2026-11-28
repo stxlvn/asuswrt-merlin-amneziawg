@@ -30,6 +30,10 @@ RULES = [
 bad = 0
 for rel in ROUTER_SCRIPTS:
     path = os.path.join(ROOT, rel)
+    with open(path, "rb") as fb:
+        if b"\r" in fb.read():
+            print("%s: contains CR bytes (CRLF breaks sh on the router)" % rel)
+            bad += 1
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             code = line.split("#", 1)[0] if not line.lstrip().startswith("#") else ""

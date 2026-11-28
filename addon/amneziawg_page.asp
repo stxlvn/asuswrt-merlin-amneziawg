@@ -1069,7 +1069,7 @@ function initTagList(fieldId, opts){
                 </tr>
                 <tr>
                     <th>Persistent Keepalive</th>
-                    <td><input type="text" class="input_6_table" id="awg_peer_keepalive" maxlength="4" placeholder="25"> сек</td>
+                    <td><input type="text" class="input_6_table" id="awg_peer_keepalive" maxlength="11" placeholder="25"> сек <span style="color:#888; font-size:11px;">число или диапазон, например 25-35</span></td>
                 </tr>
                 </table>
 
