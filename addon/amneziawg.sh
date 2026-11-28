@@ -506,6 +506,8 @@ geosite_path(){
     esac
 }
 
+in_list(){ case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
 geoip_file(){ echo "$GEO_DIR/geoip/$1.cidr"; }
 geosite_file(){ echo "$GEO_DIR/services/$1.txt"; }
 
@@ -595,10 +597,14 @@ geo_update(){
     _jobs=""
     for _s in $(selected_services awg_geoip_services); do
         [ "$_mode" = missing ] && [ -s "$(geoip_file "$_s")" ] && continue
+        in_list "$_s" "$GEOIP_SERVICES" ||
+            log_msg "Geo: '$_s' is not in the built-in GeoIP list, trying anyway (typo?)"
         _jobs="$_jobs geoip:$_s"
     done
     for _s in $(selected_services awg_geosite_services); do
         [ "$_mode" = missing ] && [ -s "$(geosite_file "$_s")" ] && continue
+        in_list "$_s" "$GEOSITE_SERVICES" ||
+            log_msg "Geo: '$_s' is not in the built-in GeoSite list, trying anyway (typo?)"
         _jobs="$_jobs geosite:$_s"
     done
 
