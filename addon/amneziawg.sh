@@ -151,6 +151,20 @@ nvram_get_safe(){
 
 file_hash(){ md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
+# Merlin's ash has no working `command -v`: find programs by scanning PATH.
+have(){
+    _hv_ifs=$IFS
+    IFS=:
+    for _hv_d in $PATH; do
+        if [ -n "$_hv_d" ] && [ -f "$_hv_d/$1" ] && [ -x "$_hv_d/$1" ]; then
+            IFS=$_hv_ifs
+            return 0
+        fi
+    done
+    IFS=$_hv_ifs
+    return 1
+}
+
 iface_exists(){ ip link show "$IFACE" >/dev/null 2>&1; }
 
 iface_addr4(){
@@ -842,7 +856,7 @@ ipt_init(){
     IPT_W=""
     iptables -w 5 -L INPUT -n >/dev/null 2>&1 && IPT_W="-w 5"
     IP6T=0
-    command -v ip6tables >/dev/null 2>&1 && IP6T=1
+    have ip6tables && IP6T=1
 }
 
 ipt(){ iptables $IPT_W "$@"; }
@@ -1152,7 +1166,7 @@ EOF
 flush_conntrack(){
     # Existing NAT bindings would keep already-open connections on the old
     # path; dropping them makes clients reconnect through the new one.
-    command -v conntrack >/dev/null 2>&1 && conntrack -F >/dev/null 2>&1
+    have conntrack && conntrack -F >/dev/null 2>&1
     return 0
 }
 

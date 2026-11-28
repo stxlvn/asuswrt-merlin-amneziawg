@@ -92,6 +92,10 @@ build_ipk(){ # <entware arch> <amneziawg-go binary> <awg binary>
     _data="$_work/data"
     mkdir -p "$_data/opt/amneziawg" "$_data/opt/etc/init.d" "$_data/jffs/addons/amneziawg" "$_work/control"
 
+    # The symlink must be IN the package: 1.6.0 shipped it, so opkg removes
+    # it as an obsolete file after postinst when the new package lacks it.
+    mkdir -p "$_data/opt/bin"
+    ln -s ../amneziawg/awg "$_data/opt/bin/awg"
     install -m 755 "$_go" "$_data/opt/amneziawg/amneziawg-go"
     install -m 755 "$_awg" "$_data/opt/amneziawg/awg"
     install -m 755 addon/amneziawg.sh "$_data/jffs/addons/amneziawg/amneziawg.sh"
