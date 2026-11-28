@@ -331,8 +331,8 @@ op_begin(){
 
 op_end(){ # op_end <rc> [message]
     [ -n "$OP_ID" ] || return 0
-    _st=done
-    [ "$1" -eq 0 ] || _st=error
+    _st="done"
+    [ "$1" -eq 0 ] || _st="error"
     printf '%s|%s|%s|%s\n' "$OP_ID" "$OP_NAME" "$_st" "$(printf '%s' "$2" | tr '|\n' '/ ')" > "$OP_FILE"
     status_write
 }
@@ -1126,10 +1126,8 @@ fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo>
         [ -n "$_pol" ] || continue
         case "$_pol" in
             direct) ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
-            # shellcheck disable=SC2086
             vpn_all) ip6t -A AWG6 -m mac --mac-source "$_mac" $_rej ;;
             vpn_geo)
-                # shellcheck disable=SC2086
                 [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] &&
                     ip6t -A AWG6 -m mac --mac-source "$_mac" -m set --match-set "$SET_DNS6" dst $_rej
                 ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
@@ -1138,10 +1136,8 @@ fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo>
 $2
 EOF
     case "$1" in
-        # shellcheck disable=SC2086
         vpn_all) ip6t -A AWG6 $_rej ;;
         vpn_geo)
-            # shellcheck disable=SC2086
             [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] && ip6t -A AWG6 -m set --match-set "$SET_DNS6" dst $_rej ;;
     esac
     log_msg "IPv6 leak guard applied"
