@@ -28,8 +28,9 @@ Everything is built by one multi-stage `Dockerfile`; `./build.sh` runs it and th
 
 - `amneziawg-go`: pure Go, cross-compiled for arm64, arm GOARM=7 (armv7-3.2) and arm GOARM=5 (armv7-2.6),
   with `PreallocatedBuffersPerPool` patched from 0 to 1024 (see the load-crash section below).
-- `awg` (amneziawg-tools CLI): static musl binaries from the musl.cc `aarch64-linux-musl` and
-  `arm-linux-musleabi` (soft-float) toolchains, pinned by SHA-512. awg needs no kernel headers or router
+- `awg` (amneziawg-tools CLI): static musl binaries from the `aarch64-unknown-linux-musl` and
+  `arm-unknown-linux-musleabi` (soft-float) toolchains of github.com/cross-tools/musl-cross, pinned by
+  SHA-256. (musl.cc does not answer GitHub Actions runners, the first 2.0.0 release build died on it.) awg needs no kernel headers or router
   toolchain; a static musl binary runs on every Merlin userland. (Up to 1.6.0 the aarch64 awg was built with
   the Broadcom HND toolchain against a Merlin kernel tree, and ARM32 had a separate Dockerfile.arm32.)
 - Version pins are ONLY in the `Dockerfile`: `AWG_GO_REF`/`AWG_GO_COMMIT` and `AWG_TOOLS_REF`/`AWG_TOOLS_COMMIT`

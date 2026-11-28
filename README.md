@@ -200,7 +200,7 @@ IPv6-соединения там, где по IPv4 трафик пошёл бы 
 
 Собирает в Docker `amneziawg-go` (aarch64, armv7, armv5) и статический `awg` (aarch64, arm на musl),
 затем пакует `output/amneziawg_<версия>-1_<arch>.ipk` и `output/SHA256SUMS`.
-Версии AmneziaWG закреплены в `Dockerfile` (тег + хеш коммита), тулчейны musl.cc проверяются по SHA-512.
+Версии AmneziaWG закреплены в `Dockerfile` (тег + хеш коммита), тулчейны musl (github.com/cross-tools/musl-cross) проверяются по SHA-256.
 Ядро и исходники прошивки не нужны.
 
 Версия пакета берётся из `AWG_VERSION` в `addon/amneziawg.sh`. Релиз: тег `vX.Y.Z` → GitHub Actions

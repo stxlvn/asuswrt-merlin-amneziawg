@@ -192,7 +192,7 @@ Only Docker (with BuildKit) and GNU tar (`brew install gnu-tar` on macOS) are ne
 
 Builds `amneziawg-go` (aarch64, armv7, armv5) and a static `awg` (aarch64, arm, musl) in Docker, then packages
 `output/amneziawg_<version>-1_<arch>.ipk` and `output/SHA256SUMS`. AmneziaWG versions are pinned in the `Dockerfile`
-(tag + commit hash), the musl.cc toolchains are checked by SHA-512. No kernel or firmware sources are needed.
+(tag + commit hash), the musl toolchains (github.com/cross-tools/musl-cross) are checked by SHA-256. No kernel or firmware sources are needed.
 
 The package version is `AWG_VERSION` in `addon/amneziawg.sh`. Release: push tag `vX.Y.Z`; GitHub Actions builds the
 packages and creates a draft release with `SHA256SUMS`.

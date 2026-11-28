@@ -2,7 +2,8 @@
 # =============================================================
 # Builds every router binary for AmneziaWG on Asuswrt-Merlin:
 #   amneziawg-go  (userspace daemon, pure Go)   -> aarch64, armv7 (GOARM=7), armv5 (GOARM=5)
-#   awg           (amneziawg-tools CLI, C)      -> aarch64, arm (static musl, soft-float)
+#   awg           (amneziawg-tools CLI, C)      -> aarch64, arm (static musl, soft-float;
+#                 toolchains from github.com/cross-tools/musl-cross)
 # No kernel sources, no router toolchain: awg does not need kernel headers,
 # and static musl binaries run on every Merlin glibc/uClibc userland.
 #
@@ -13,7 +14,6 @@
 # an older daemon does not know fails setconf with "invalid UAPI device key".
 # =============================================================
 ARG GO_VERSION=1.25
-ARG ALPINE_VERSION=3.20
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS go-build
 ARG AWG_GO_REF=v3.1.20261116
@@ -35,29 +35,38 @@ RUN mkdir /out && \
     GOARCH=arm   GOARM=7  go build -ldflags="-s -w -buildid=" -o /out/amneziawg-go-armv7 . && \
     GOARCH=arm   GOARM=5  go build -ldflags="-s -w -buildid=" -o /out/amneziawg-go-armv5 .
 
-FROM --platform=linux/amd64 alpine:${ALPINE_VERSION} AS awg-build
+FROM --platform=linux/amd64 ubuntu:24.04 AS awg-build
 ARG AWG_TOOLS_REF=v3.1.20260812
 ARG AWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
-RUN apk add --no-cache curl git make file
-# musl.cc cross toolchains, pinned by the SHA-512 musl.cc publishes
-WORKDIR /opt
-RUN curl -fsSLO https://musl.cc/aarch64-linux-musl-cross.tgz && \
-    curl -fsSLO https://musl.cc/arm-linux-musleabi-cross.tgz && \
-    printf '%s  %s\n' \
-      8695ff86979cdf30fbbcd33061711f5b1ebc3c48a87822b9ca56cde6d3a22abd4dab30fdcd1789ac27c6febbaeb9e5bde59d79d66552fae53d54cc1377a19272 aarch64-linux-musl-cross.tgz \
-      000e9e49a24ad581c2096c52dc28942688c422b8beed8c6b7c46f82029bbebae8e513118a44da36827907e215c6eca543b5d87da762ed6e37ead0a739ef403b7 arm-linux-musleabi-cross.tgz \
-      | sha512sum -c - && \
-    tar xzf aarch64-linux-musl-cross.tgz && tar xzf arm-linux-musleabi-cross.tgz && rm -f ./*.tgz
+# musl cross toolchains from github.com/cross-tools/musl-cross (GitHub-hosted,
+# so CI runners can reach them; musl.cc refuses GitHub Actions), pinned by the
+# SHA-256 GitHub publishes for each release asset.
+ARG MUSL_CROSS_RELEASE=20261001
+ARG MUSL_CROSS_SHA_AARCH64=7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
+ARG MUSL_CROSS_SHA_ARM=c8df15a93d71a8080c9f5b10a6d63603413a10c873eb9ad0c4bd8599a0516d1c
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends ca-certificates curl git make xz-utils file && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/x-tools
+RUN set -e; \
+    base="https://github.com/cross-tools/musl-cross/releases/download/$MUSL_CROSS_RELEASE"; \
+    curl -fsSL --retry 3 -o aarch64.tar.xz "$base/aarch64-unknown-linux-musl.tar.xz"; \
+    curl -fsSL --retry 3 -o arm.tar.xz "$base/arm-unknown-linux-musleabi.tar.xz"; \
+    printf '%s  %s\n' "$MUSL_CROSS_SHA_AARCH64" aarch64.tar.xz "$MUSL_CROSS_SHA_ARM" arm.tar.xz | sha256sum -c -; \
+    tar -xJf aarch64.tar.xz; tar -xJf arm.tar.xz; rm -f ./*.tar.xz
 WORKDIR /src
 RUN git clone --depth 1 --branch "$AWG_TOOLS_REF" https://github.com/amnezia-vpn/amneziawg-tools.git . && \
     test "$(git rev-parse HEAD)" = "$AWG_TOOLS_COMMIT"
-RUN mkdir /out && cd src && \
-    for t in aarch64:aarch64-linux-musl arm:arm-linux-musleabi; do \
+# arm-*-musleabi is soft-float: runs on every ARM32 router, FPU or not
+RUN set -e; mkdir /out; cd src; \
+    for t in aarch64:aarch64-unknown-linux-musl arm:arm-unknown-linux-musleabi; do \
         arch=${t%%:*}; tc=${t#*:}; \
-        make clean >/dev/null && \
-        make CC=/opt/$tc-cross/bin/$tc-gcc LDFLAGS=-static PLATFORM_CFLAGS= wg && \
-        /opt/$tc-cross/bin/$tc-strip -o /out/awg-$arch wg || exit 1; \
-    done && \
+        cc=$(find /opt/x-tools -name "$tc-gcc" \( -type f -o -type l \) | head -n 1); \
+        [ -n "$cc" ] || { echo "no $tc-gcc in /opt/x-tools"; exit 1; }; \
+        make clean >/dev/null; \
+        make CC="$cc" LDFLAGS=-static PLATFORM_CFLAGS= wg; \
+        "${cc%-gcc}-strip" -o "/out/awg-$arch" wg; \
+    done; \
     file /out/*
 
 FROM scratch AS export
