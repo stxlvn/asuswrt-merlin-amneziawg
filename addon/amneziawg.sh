@@ -1,277 +1,502 @@
 #!/bin/sh
 # =============================================================
 # AmneziaWG addon backend for Asuswrt-Merlin
-# Userspace amneziawg-go, per-device policy routing, GeoIP/GeoSite
+# Userspace amneziawg-go + awg, per-device policy routing, GeoIP/GeoSite.
+#
+# Runs under BusyBox ash: POSIX sh only (no arrays, no [[ ]], no bashisms).
+# Every path below can be overridden from the environment; tests/ uses that
+# to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="1.5.6"
-ADDON_DIR="/jffs/addons/amneziawg"
-AWG_DIR="/opt/amneziawg"
+AWG_VERSION="2.0.0"
+REPO="stxlvn/asuswrt-merlin-amneziawg"
+
+: "${ADDON_DIR:=/jffs/addons/amneziawg}"
+: "${AWG_DIR:=/opt/amneziawg}"
+: "${SETTINGS:=/jffs/addons/custom_settings.txt}"
+: "${WWW_DIR:=/www/user}"
+: "${RUN_DIR:=/tmp/amneziawg}"
+: "${JFFS_SCRIPTS:=/jffs/scripts}"
+: "${DNSMASQ_INCLUDE:=/jffs/configs/dnsmasq.conf.add}"
+: "${DNSMASQ_ACTIVE_CONF:=/tmp/etc/dnsmasq.conf}"
+: "${HELPER_SH:=/usr/sbin/helper.sh}"
+: "${MENU_TREE:=/www/require/modules/menuTree.js}"
+: "${GEO_BASE_URL:=https://raw.githubusercontent.com/itdoginfo/allow-domains/main}"
+: "${INSTALLER_URL:=https://raw.githubusercontent.com/$REPO/main/install.sh}"
+: "${AWG_PATH_PREFIX:=/opt/bin:/opt/sbin}"
+: "${SYS_ROOT:=}"                       # "" on the router; a fake root in tests/
+: "${MENU_TREE_TMP:=$SYS_ROOT/tmp/menuTree.js}"
+: "${VERIFY_TIMEOUT:=60}"                # seconds to wait for the first handshake
+
+# Entware binaries are not on PATH when called from httpd/cron/service-event.
+export PATH="$AWG_PATH_PREFIX:$PATH"
+# Byte semantics for awk/sort; also sidesteps busybox tr/locale surprises.
+export LC_ALL=C
+
+SELF="$ADDON_DIR/amneziawg.sh"
+PAGE="$ADDON_DIR/amneziawg_page.asp"
+IFACE="awg0"
 CONF="$AWG_DIR/awg0.conf"
+IFACE_ENV="$AWG_DIR/awg0.env"
 AWG_GO="$AWG_DIR/amneziawg-go"
 AWG_BIN="$AWG_DIR/awg"
-IFACE="awg0"
-STATUS_FILE="/www/user/awg_status.htm"
-SETTINGS="/jffs/addons/custom_settings.txt"
-CLIENTS_FILE="$AWG_DIR/clients.list"
 GEO_DIR="$AWG_DIR/geo"
-IPSET_NAME="awg_dst"
-FWMARK="0x100"
 DNSMASQ_AWG_CONF="$AWG_DIR/dnsmasq_awg.conf"
-DNSMASQ_INCLUDE="/jffs/configs/dnsmasq.conf.add"
-DNSMASQ_ACTIVE_CONF="/tmp/etc/dnsmasq.conf"
-SCRIPT_NAME="amneziawg"
+STATUS_FILE="$WWW_DIR/awg_status.htm"
+LOG_FILE="$RUN_DIR/amneziawg.log"
+DAEMON_LOG="$RUN_DIR/daemon.log"
+LOCK_DIR="$RUN_DIR/lock"
+OP_FILE="$RUN_DIR/op"
+WANTED_FLAG="$RUN_DIR/wanted"
+COUNTS_FILE="$RUN_DIR/counts"
+PRERESOLVE_LIST="$RUN_DIR/preresolve.txt"
+RP_SAVE="$RUN_DIR/rp_filter_all"
+NO_AUTOSTART_FLAG="$SYS_ROOT/tmp/.awg_no_autostart"
+
 RT_TABLE=300
-AWG_CHAIN="AWG"
-LOCKDIR="/tmp/.awg_lock"
-ALLOWDOMAINS_BASE="https://raw.githubusercontent.com/itdoginfo/allow-domains/main"
+MARK="0x100"
+MARK_MASK="0x100"
+PRIO_MARK=98
+PRIO_SRC=100
+MTU_DEFAULT=1280
+PRERESOLVE_MAX=300
+
+SET_GEO="awg_geo"     # GeoIP CIDRs + custom IPs, rebuilt on every apply
+SET_DNS="awg_dns"     # IPv4 answers dnsmasq got for GeoSite/custom domains
+SET_DNS6="awg_dns6"   # IPv6 answers for the same domains (IPv6 leak guard)
+
+DOH_IPS="8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
+
+# Names must match files that exist upstream in itdoginfo/allow-domains
+# (see geosite_path). Mirrored as geoIpList/geoSiteList in the web page.
 GEOIP_SERVICES="cloudflare cloudfront digitalocean discord google_meet hetzner meta ovh roblox telegram twitter"
 GEOSITE_SERVICES="cloudflare cloudfront digitalocean discord google_ai google_meet google_play hdrezka hetzner meta ovh roblox telegram tiktok twitter youtube anime block geoblock hodca news porn ru_inside ru_outside ua_inside"
 
-# Ensure Entware binaries are in PATH (not set when called from httpd/service-event).
-export PATH="/opt/bin:/opt/sbin:$PATH"
-
-# `-w <secs>` (wait for the xtables lock instead of erroring/hanging on
-# contention) was added in iptables 1.4.20; older builds (e.g. 1.4.15, still
-# shipped by some Merlin firmware versions) reject it outright with
-# "Bad argument". Detect support once and use whatever's safe everywhere,
-# instead of assuming every router's iptables understands v1.4.8's -w 5.
-IPT_W=""
-iptables -w 5 -L INPUT -n >/dev/null 2>&1 && IPT_W="-w 5"
-
-# Merlin firmware ships its own /usr/sbin/ipset, built and matched against
-# the router's actual kernel -- this is what Merlin itself uses internally
-# (the WGCI/parental-control ipset rules). Prefer it over Entware's ipset:
-# Entware's build is glibc 2.27 for a generic armv7 Cortex-A9 target, and on
-# at least one router that combination segfaults deterministically at the
-# same instruction offset for *every* dynamically-linked Entware binary that
-# hits that code path (verified: the on-disk ld-2.27.so is byte-identical to
-# upstream, not corrupted -- this is a real kernel/glibc ABI mismatch, not a
-# broken install). v1.4.6..v1.4.9 chased this as an LD_LIBRARY_PATH issue
-# (see git history) and improved things, but the firmware's own binary sidesteps
-# the whole Entware/glibc dependency for the one external tool this script
-# actually needs. Fall back to Entware's ipset for routers that don't ship
-# the native binary.
-run_ipset(){
-    if [ -x /usr/sbin/ipset ]; then
-        /usr/sbin/ipset "$@"
-    else
-        LD_LIBRARY_PATH="/opt/lib:$LD_LIBRARY_PATH" ipset "$@"
-    fi
-}
-
-# --- Helpers ---
+# =============================================================
+# Logging
+# =============================================================
 
 log_msg(){
-    logger -t "$SCRIPT_NAME" "$1"
+    logger -t amneziawg "$*" 2>/dev/null
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
+    printf '%s %s\n' "$(date '+%b %d %H:%M:%S')" "$*" >> "$LOG_FILE"
+    [ -t 2 ] && printf '%s\n' "$*" >&2
+    return 0
 }
 
-# `nvram get` talks to the firmware's envrams daemon over a socket and has
-# NO built-in timeout -- a lost reply parks the caller forever (this
-# router's busybox doesn't even ship a `timeout` command to bound it from
-# outside). Documented upstream as "the nvram-get wedge"
-# (github.com/william-aqn/asuswrt-merlin-amneziawg): rare per-call, but this
-# script calls nvram get on paths that run on every start/save/geo-update
-# (setup_ipv6_block, restart_dnsmasq_when_idle's poll loop -- up to 30x per
-# call), and a background caller (restart_dnsmasq_when_idle runs via `&`)
-# that wedges never gets noticed or cleaned up, just accumulates. Never call
-# `nvram get` unguarded on a repeating path -- always go through this.
+# Keep our own log small: it is read on every status refresh.
+log_trim(){
+    [ -f "$LOG_FILE" ] || return 0
+    [ "$(wc -l < "$LOG_FILE")" -gt 400 ] || return 0
+    tail -n 200 "$LOG_FILE" > "$LOG_FILE.tmp" && mv -f "$LOG_FILE.tmp" "$LOG_FILE"
+}
+
+# =============================================================
+# Settings (Merlin custom_settings.txt, "key value" per line)
+# =============================================================
+
+# Read every awg_* key with ONE awk call into S_<key> shell variables,
+# instead of one awk fork per key.
+settings_load(){
+    [ -n "$SETTINGS_LOADED" ] && return 0
+    SETTINGS_LOADED=1
+    [ -f "$SETTINGS" ] || return 0
+    eval "$(awk 'BEGIN { q = sprintf("%c", 39); rep = q "\"" q "\"" q }
+        $1 ~ /^awg_[A-Za-z0-9_]+$/ && !($1 in seen) {
+            seen[$1] = 1
+            v = $0; sub(/^[^ ]+ ?/, "", v); sub(/\r$/, "", v)
+            gsub(q, rep, v)
+            printf "S_%s=%s%s%s\n", $1, q, v, q
+        }' "$SETTINGS")"
+}
+
+settings_reload(){
+    for _v in $(set | sed -n 's/^\(S_awg_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$_v"
+    done
+    SETTINGS_LOADED=""
+    settings_load
+}
+
+# setting <key>: print the value of awg_<key>-style key (empty if unset).
+setting(){
+    settings_load
+    eval "printf '%s' \"\${S_$1:-}\""
+}
+
+# `nvram get` has no timeout of its own and has been seen to hang forever
+# (the "envrams wedge"); never call it unguarded on a path that repeats.
 nvram_get_safe(){
-    local key="$1" max="${2:-5}" tmpf="/tmp/.awg_nvram_$$"
-    nvram get "$key" > "$tmpf" 2>/dev/null &
-    local nv_pid=$! waited=0
-    while kill -0 "$nv_pid" 2>/dev/null; do
-        waited=$((waited + 1))
-        [ $waited -ge $max ] && { kill -9 "$nv_pid" 2>/dev/null; rm -f "$tmpf"; return 1; }
+    mypid
+    _nv_tmp="$RUN_DIR/.nvram.$MYPID.$1"
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
+    nvram get "$1" > "$_nv_tmp" 2>/dev/null &
+    _nv_pid=$! _nv_wait=0
+    while kill -0 "$_nv_pid" 2>/dev/null; do
+        _nv_wait=$((_nv_wait + 1))
+        if [ "$_nv_wait" -ge 5 ]; then
+            kill -9 "$_nv_pid" 2>/dev/null
+            rm -f "$_nv_tmp"
+            return 1
+        fi
         sleep 1
     done
-    cat "$tmpf" 2>/dev/null
-    rm -f "$tmpf"
+    cat "$_nv_tmp" 2>/dev/null
+    rm -f "$_nv_tmp"
 }
 
-get_setting(){
-    awk -v key="$1" '$1==key{sub(/^[^ ]+ /,"");print;exit}' "$SETTINGS" 2>/dev/null
+# =============================================================
+# Small helpers
+# =============================================================
+
+file_hash(){ md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+iface_exists(){ ip link show "$IFACE" >/dev/null 2>&1; }
+
+iface_addr4(){
+    ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }'
 }
 
-is_running(){
-    ip link show "$IFACE" >/dev/null 2>&1
+# "a, b,c" -> "a b c" with blanks and CRs removed
+csv_words(){ printf '%s' "$1" | tr ',;\r\n' '    '; }
+
+# Lowercased service name, or nothing if it has characters we never expect
+# (keeps names out of paths/URLs unless they are plain [a-z0-9_-]).
+svc_name(){
+    printf '%s' "$1" | awk '{ s = tolower($0); gsub(/[ \t\r]/, "", s); if (s ~ /^[a-z0-9_-]+$/) print s }'
 }
 
-get_lan_net(){
-    ip -4 route show dev br0 2>/dev/null | awk '$1 ~ /^[0-9]/ && $1 ~ /\// {print $1; exit}'
+is_uint(){
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 10 ] && [ "$1" -le "${2:-4294967295}" ] 2>/dev/null
 }
 
-get_router_ip(){
-    ip -4 addr show br0 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}'
+# N or N-M with N <= M <= max
+is_range(){
+    case "$1" in
+        *-*) _ra=${1%%-*}; _rb=${1#*-} ;;
+        *)   _ra=$1; _rb=$1 ;;
+    esac
+    is_uint "$_ra" "${2:-4294967295}" && is_uint "$_rb" "${2:-4294967295}" && [ "$_ra" -le "$_rb" ]
 }
 
-get_endpoint(){
-    awk -F'[ =:]+' '/^Endpoint/{print $2}' "$CONF" 2>/dev/null
+is_wgkey(){ printf '%s' "$1" | grep -qE '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'; }
+
+is_ipv4(){
+    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    _ip_old_ifs=$IFS; IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$_ip_old_ifs
+    [ $# -eq 4 ] || return 1
+    for _o in "$@"; do is_uint "$_o" 255 || return 1; done
 }
 
-flush_conntrack(){
-    if command -v conntrack >/dev/null 2>&1 && conntrack -D --mark "$FWMARK"/"$FWMARK" 2>/dev/null; then
+is_cidr4(){
+    case "$1" in
+        */*) is_ipv4 "${1%/*}" && is_uint "${1#*/}" 32 ;;
+        *) is_ipv4 "$1" ;;
+    esac
+}
+
+is_mac(){ printf '%s' "$1" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; }
+
+# on/off for awg's boolean keys (accepts the spellings config exports use)
+norm_bool(){
+    case "$1" in
+        1|[Oo][Nn]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) echo on ;;
+        0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) echo off ;;
+        *) return 1 ;;
+    esac
+}
+
+endpoint_host(){
+    case "$1" in
+        \[*\]:*) _eh=${1#\[}; printf '%s' "${_eh%%\]*}" ;;
+        *) printf '%s' "${1%:*}" ;;
+    esac
+}
+
+# Standard base64 decoder in awk: no dependency on coreutils-base64,
+# openssl or a busybox base64 applet (none of them is guaranteed on Merlin).
+b64_decode(){
+    awk 'BEGIN {
+            a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            for (i = 0; i < 64; i++) val[substr(a, i + 1, 1)] = i
+            p[0] = 1; for (i = 1; i <= 8; i++) p[i] = p[i - 1] * 2
+        }
+        { s = s $0 }
+        END {
+            n = length(s); buf = 0; bits = 0
+            for (i = 1; i <= n; i++) {
+                ch = substr(s, i, 1)
+                if (!(ch in val)) continue
+                buf = buf * 64 + val[ch]; bits += 6
+                if (bits >= 8) {
+                    bits -= 8
+                    c = int(buf / p[bits]); buf -= c * p[bits]
+                    printf "%c", c
+                }
+            }
+        }'
+}
+
+wait_for(){ # wait_for <seconds> <command...>
+    _wf_max=$1; shift
+    _wf_i=0
+    while [ "$_wf_i" -lt "$_wf_max" ]; do
+        "$@" && return 0
+        sleep 1
+        _wf_i=$((_wf_i + 1))
+    done
+    "$@"
+}
+
+br0_has_ip(){ ip -4 addr show br0 2>/dev/null | grep -q "inet "; }
+has_default_route(){ ip -4 route show default 2>/dev/null | grep -q .; }
+dns_ready(){ nslookup localhost 127.0.0.1 >/dev/null 2>&1; }
+
+# =============================================================
+# Lock (one global lock for everything that touches the tunnel/firewall)
+# =============================================================
+
+LOCK_DEPTH=0
+
+# $$ is the PARENT's pid inside a ( ... ) & subshell; read our own from
+# /proc (the redirection is done by this shell itself, no fork).
+mypid(){ read -r MYPID _mp_rest < /proc/self/stat 2>/dev/null || MYPID=$$; }
+
+lock_busy(){
+    [ -d "$LOCK_DIR" ] || return 1
+    _lp=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null
+}
+
+lock_acquire(){
+    if [ "$LOCK_DEPTH" -gt 0 ]; then
+        LOCK_DEPTH=$((LOCK_DEPTH + 1))
         return 0
     fi
-    conntrack -F 2>/dev/null
-}
-
-save_and_set_rp_filter(){
-    for iface in all awg0 br0; do
-        local f="/proc/sys/net/ipv4/conf/$iface/rp_filter"
-        [ -f "$f" ] && cat "$f" > "/tmp/.awg_rp_$iface" 2>/dev/null
-        echo 2 > "$f" 2>/dev/null
-    done
-}
-
-restore_rp_filter(){
-    for iface in all awg0 br0; do
-        local saved="/tmp/.awg_rp_$iface"
-        local f="/proc/sys/net/ipv4/conf/$iface/rp_filter"
-        if [ -f "$saved" ]; then
-            cat "$saved" > "$f" 2>/dev/null
-            rm -f "$saved"
-        fi
-    done
-}
-
-# Wait for process to exit. Usage: wait_for_pid_exit <name> <timeout>
-wait_for_pid_exit(){
-    local pname="$1" max="${2:-10}" i=0
-    while [ $i -lt $max ]; do
-        pidof "$pname" >/dev/null 2>&1 || return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
-}
-
-# Wait for DNS resolver. Usage: wait_for_dns <timeout>
-wait_for_dns(){
-    local max="${1:-10}" i=0
-    while [ $i -lt $max ]; do
-        nslookup localhost 127.0.0.1 >/dev/null 2>&1 && return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
-}
-
-# Wait for network interface IP. Usage: wait_for_iface_ip <iface> <timeout>
-wait_for_iface_ip(){
-    local iface="$1" max="${2:-10}" i=0
-    while [ $i -lt $max ]; do
-        ip -4 addr show "$iface" 2>/dev/null | grep -q "inet " && return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
-}
-
-# Wait for interface to appear. Usage: wait_for_iface <iface> <timeout>
-wait_for_iface(){
-    local iface="$1" max="${2:-10}" i=0
-    while [ $i -lt $max ]; do
-        ip link show "$iface" >/dev/null 2>&1 && return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
-}
-
-acquire_lock(){
-    local tries=0
-    while ! mkdir "$LOCKDIR" 2>/dev/null; do
-        if [ -f "$LOCKDIR/pid" ]; then
-            local old_pid
-            old_pid=$(cat "$LOCKDIR/pid" 2>/dev/null)
-            if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
-                rm -rf "$LOCKDIR"
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
+    _lt=0
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+        if ! lock_busy; then
+            # Holder is dead, or it has just created the dir and not yet
+            # written its pid: give it one second before calling it stale.
+            if [ -f "$LOCK_DIR/pid" ] || [ "$_lt" -ge 1 ]; then
+                rm -rf "$LOCK_DIR"
                 continue
             fi
         fi
-        tries=$((tries + 1))
-        [ $tries -ge 30 ] && { log_msg "ERROR: lock timeout"; return 1; }
+        _lt=$((_lt + 1))
+        if [ "$_lt" -ge 60 ]; then
+            log_msg "ERROR: another AmneziaWG operation is still running"
+            return 1
+        fi
         sleep 1
     done
-    echo $$ > "$LOCKDIR/pid"
+    mypid
+    echo "$MYPID" > "$LOCK_DIR/pid"
+    LOCK_DEPTH=1
 }
 
-release_lock(){
-    rm -rf "$LOCKDIR"
+lock_release(){
+    [ "$LOCK_DEPTH" -gt 1 ] && { LOCK_DEPTH=$((LOCK_DEPTH - 1)); return 0; }
+    [ "$LOCK_DEPTH" -eq 1 ] && rm -rf "$LOCK_DIR"
+    LOCK_DEPTH=0
 }
 
-human_size(){
-    local bytes=${1:-0}
-    if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
-        echo "$bytes" | awk '{printf "%.1f GiB", $1/1073741824}'
-    elif [ "$bytes" -ge 1048576 ] 2>/dev/null; then
-        echo "$bytes" | awk '{printf "%.1f MiB", $1/1048576}'
-    elif [ "$bytes" -ge 1024 ] 2>/dev/null; then
-        echo "$bytes" | awk '{printf "%.1f KiB", $1/1024}'
-    else
-        echo "${bytes} B"
+on_exit(){
+    [ "$LOCK_DEPTH" -gt 0 ] && rm -rf "$LOCK_DIR"
+    [ -n "$GEO_LOCK_OWNED" ] && rm -f "$RUN_DIR/geo.lock"
+}
+
+# =============================================================
+# Operation tracking for the web UI
+# The page sends "awg<action>_<token>" and polls the status file until
+# op.id == token and op.state != running. Matching log text (what older
+# versions did) also matched lines left over from the previous run.
+# =============================================================
+
+OP_ID=""
+OP_NAME=""
+
+op_begin(){
+    OP_ID=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9')
+    OP_NAME=$2
+    [ -n "$OP_ID" ] || return 0
+    printf '%s|%s|running|\n' "$OP_ID" "$OP_NAME" > "$OP_FILE"
+    status_write
+}
+
+op_end(){ # op_end <rc> [message]
+    [ -n "$OP_ID" ] || return 0
+    _st=done
+    [ "$1" -eq 0 ] || _st=error
+    printf '%s|%s|%s|%s\n' "$OP_ID" "$OP_NAME" "$_st" "$(printf '%s' "$2" | tr '|\n' '/ ')" > "$OP_FILE"
+    status_write
+}
+
+# =============================================================
+# Config generation
+# =============================================================
+
+# I1-I5 are stored base64-encoded (one key per field, so each value stays
+# under Merlin's per-value limit); <2.0.0 stored all five in awg_initdata.
+initdata_field(){ # initdata_field <n>
+    _b=$(setting "awg_i$1_b64")
+    if [ -n "$_b" ]; then
+        printf '%s' "$_b" | b64_decode | tr -d '\r\n'
+        return 0
     fi
+    # The legacy blob only counts while no per-field key is set at all;
+    # otherwise an I field cleared in the UI would come back from it.
+    [ -n "$(setting awg_i1_b64)$(setting awg_i2_b64)$(setting awg_i3_b64)$(setting awg_i4_b64)$(setting awg_i5_b64)" ] && return 0
+    _legacy=$(setting awg_initdata)
+    [ -n "$_legacy" ] || return 0
+    printf '%s' "$_legacy" | b64_decode | awk -v k="I$1" '
+        { line = $0; sub(/\r$/, "", line) }
+        line ~ "^" k "[ \t]*=" { sub(/^[^=]*=[ \t]*/, "", line); print line; exit }'
 }
 
-# Download a single GeoIP service subnet list (IPv4 only)
-# Source: github.com/itdoginfo/allow-domains (Subnets/IPv4/<svc>.lst)
-download_geoip_service(){
-    local svc="$1"
-    svc=$(echo "$svc" | tr -d ' ' | tr 'A-Z' 'a-z')
-    [ -z "$svc" ] && return 1
-    local tmp="$GEO_DIR/geoip/.dl_${svc}.tmp"
-    local attempt=0 http_code rc
-    while [ $attempt -lt 5 ]; do
-        attempt=$((attempt + 1))
-        http_code=$(curl -s -o "$tmp" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
-            --connect-timeout 10 --max-time 30 -L "${ALLOWDOMAINS_BASE}/Subnets/IPv4/${svc}.lst" 2>/dev/null)
-        rc=$?
-        if [ "$rc" -eq 0 ] && [ "$http_code" = "200" ] && [ -s "$tmp" ]; then
-            grep -v ":" "$tmp" > "$GEO_DIR/geoip/${svc}.cidr"
-            rm -f "$tmp"
-            [ -s "$GEO_DIR/geoip/${svc}.cidr" ] || { rm -f "$GEO_DIR/geoip/${svc}.cidr"; return 1; }
-            return 0
+# Writes $CONF and $IFACE_ENV from settings. Sets CONFIG_CHANGED=1 when
+# either differs from what was there before. Returns 1 on invalid settings.
+CONFIG_CHANGED=0
+gen_config(){
+    CONFIG_CHANGED=0
+    _v_jmin="" _v_jmax=""
+    mkdir -p "$AWG_DIR"
+
+    _privkey=$(setting awg_privatekey)
+    _pubkey=$(setting awg_peer_pubkey)
+    _psk=$(setting awg_peer_psk)
+    _endpoint=$(setting awg_peer_endpoint)
+    _allowed=$(setting awg_peer_allowedips)
+    _keepalive=$(setting awg_peer_keepalive)
+    _listen=$(setting awg_listenport)
+    _hpk=$(setting awg_header_protection_key)
+    _address=$(setting awg_address)
+    _mtu=$(setting awg_mtu)
+
+    if [ -z "$_privkey" ] || [ -z "$_pubkey" ] || [ -z "$_endpoint" ]; then
+        log_msg "ERROR: private key, peer public key and endpoint are required"
+        return 1
+    fi
+    is_wgkey "$_privkey" || { log_msg "ERROR: invalid private key"; return 1; }
+    is_wgkey "$_pubkey" || { log_msg "ERROR: invalid peer public key"; return 1; }
+    [ -z "$_psk" ] || is_wgkey "$_psk" || { log_msg "ERROR: invalid preshared key"; return 1; }
+    [ -z "$_hpk" ] || is_wgkey "$_hpk" || { log_msg "ERROR: invalid HeaderProtectionKey"; return 1; }
+
+    _ep_host=$(endpoint_host "$_endpoint")
+    _ep_port=${_endpoint##*:}
+    if [ -z "$_ep_host" ] || ! is_uint "$_ep_port" 65535 || [ "$_ep_port" -lt 1 ] ||
+        printf '%s' "$_ep_host" | grep -q '[^A-Za-z0-9.:_-]'; then
+        log_msg "ERROR: invalid endpoint '$_endpoint' (expected host:port)"
+        return 1
+    fi
+    if [ -n "$_listen" ] && { ! is_uint "$_listen" 65535 || [ "$_listen" -lt 1 ]; }; then
+        log_msg "ERROR: invalid listen port: $_listen"
+        return 1
+    fi
+    [ -z "$_keepalive" ] || is_uint "$_keepalive" 65535 || { log_msg "ERROR: invalid PersistentKeepalive: $_keepalive"; return 1; }
+    if [ -n "$_mtu" ] && { ! is_uint "$_mtu" 9000 || [ "$_mtu" -lt 576 ]; }; then
+        log_msg "ERROR: invalid MTU: $_mtu (576-9000)"
+        return 1
+    fi
+
+    _allowed_out=""
+    for _a in $(csv_words "${_allowed:-0.0.0.0/0}"); do
+        if printf '%s' "$_a" | grep -q '[^0-9A-Fa-f:./]'; then
+            log_msg "ERROR: invalid AllowedIPs entry: $_a"
+            return 1
         fi
-        log_msg "GeoIP $svc attempt $attempt: curl_rc=$rc http_code=${http_code:-none}"
-        # A single standalone request for a file that just failed here has
-        # always succeeded on retest, with genuine GitHub/Fastly headers --
-        # and the failing items aren't consistently first, last, or any
-        # particular file across runs. This isn't a cache-warming or
-        # rate-limit pattern (fixed/longer delays didn't help) -- it looks
-        # like anycast routing occasionally sending a fresh TCP connection
-        # to an edge with a stale/missing cache entry for this specific
-        # (moderately unpopular) repo. Each new curl process is a fresh
-        # connection with its own routing roll, so more independent
-        # attempts matters more here than a longer wait between them.
-        [ $attempt -lt 5 ] && sleep 2
+        _allowed_out="${_allowed_out:+$_allowed_out, }$_a"
     done
-    # All direct attempts failed -- if the tunnel is already up, retry once
-    # through it. Direct failures here aren't always the anycast noise above;
-    # the ISP can also be throttling/blocking raw.githubusercontent.com
-    # itself, which a direct retry will never recover from but the tunnel can.
-    if is_running; then
-        http_code=$(curl -s -o "$tmp" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
-            --interface "$IFACE" --connect-timeout 10 --max-time 30 -L "${ALLOWDOMAINS_BASE}/Subnets/IPv4/${svc}.lst" 2>/dev/null)
-        rc=$?
-        if [ "$rc" -eq 0 ] && [ "$http_code" = "200" ] && [ -s "$tmp" ]; then
-            grep -v ":" "$tmp" > "$GEO_DIR/geoip/${svc}.cidr"
-            rm -f "$tmp"
-            [ -s "$GEO_DIR/geoip/${svc}.cidr" ] || { rm -f "$GEO_DIR/geoip/${svc}.cidr"; return 1; }
-            log_msg "GeoIP $svc: direct download failed, succeeded through tunnel"
-            return 0
-        fi
-        log_msg "GeoIP $svc: tunnel fallback also failed: curl_rc=$rc http_code=${http_code:-none}"
+
+    # Interface obfuscation fields: setting key, awg key, max value, kind
+    _iface_lines=""
+    for _spec in jc:Jc:65535:u jmin:Jmin:65535:u jmax:Jmax:65535:u \
+        s1:S1:65535:u s2:S2:65535:u s3:S3:65535:u s4:S4:65535:u \
+        h1:H1:4294967295:r h2:H2:4294967295:r h3:H3:4294967295:r h4:H4:4294967295:r \
+        content_padding:ContentPaddingAddition:65535:r rekey_after:RekeyAfterTime:65535:r \
+        rekey_timeout:RekeyTimeout:65535:r reject_after:RejectAfterTime:65535:r \
+        keepalive_timeout:KeepaliveTimeout:65535:r max_handshake_attempts:MaxHandshakeAttempts:65535:r \
+        random_trailers:RandomTrailers:0:b disable_cookies:DisableCookies:0:b; do
+        _key=${_spec%%:*}; _rest=${_spec#*:}
+        _name=${_rest%%:*}; _rest=${_rest#*:}
+        _max=${_rest%%:*}; _kind=${_rest#*:}
+        _val=$(setting "awg_$_key" | tr -d ' \r')
+        [ -n "$_val" ] || continue
+        case "$_kind" in
+            u) is_uint "$_val" "$_max" || { log_msg "ERROR: invalid $_name: $_val"; return 1; } ;;
+            r) is_range "$_val" "$_max" || { log_msg "ERROR: invalid $_name: $_val"; return 1; } ;;
+            b) _val=$(norm_bool "$_val") || { log_msg "ERROR: invalid $_name (use on/off)"; return 1; } ;;
+        esac
+        # HeaderProtectionKey needs every S1-S4 padding to be >= 12 bytes;
+        # some providers ship 2.0-style S values together with a 3.0 key.
+        case "$_name" in
+            S1|S2|S3|S4)
+                if [ -n "$_hpk" ] && [ "$_val" -lt 12 ]; then
+                    log_msg "WARNING: $_name=$_val too small for HeaderProtectionKey, clamped to 12"
+                    _val=12
+                fi ;;
+        esac
+        eval "_v_$_key=\$_val"
+        _iface_lines="$_iface_lines$_name = $_val
+"
+    done
+    # amneziawg-go v3.1.20261116+ rejects Jmin > Jmax outright
+    if [ -n "$_v_jmin" ] && [ -n "$_v_jmax" ] && [ "$_v_jmin" -gt "$_v_jmax" ]; then
+        log_msg "ERROR: Jmin ($_v_jmin) must not be greater than Jmax ($_v_jmax)"
+        return 1
     fi
-    rm -f "$tmp"
-    return 1
+
+    _addr_ok=""
+    for _a in $(csv_words "$_address"); do
+        if is_cidr4 "$_a"; then
+            _addr_ok="${_addr_ok:+$_addr_ok }$_a"
+        else
+            log_msg "Address $_a skipped (only IPv4 tunnel addresses are used)"
+        fi
+    done
+
+    {
+        echo "[Interface]"
+        echo "PrivateKey = $_privkey"
+        [ -n "$_listen" ] && echo "ListenPort = $_listen"
+        printf '%s' "$_iface_lines"
+        for _n in 1 2 3 4 5; do
+            _iv=$(initdata_field "$_n")
+            [ -n "$_iv" ] && echo "I$_n = $_iv"
+        done
+        [ -n "$_hpk" ] && echo "HeaderProtectionKey = $_hpk"
+        echo ""
+        echo "[Peer]"
+        echo "PublicKey = $_pubkey"
+        [ -n "$_psk" ] && echo "PresharedKey = $_psk"
+        echo "Endpoint = $_endpoint"
+        echo "AllowedIPs = $_allowed_out"
+        [ -n "$_keepalive" ] && [ "$_keepalive" != 0 ] && echo "PersistentKeepalive = $_keepalive"
+    } > "$CONF.new"
+    chmod 600 "$CONF.new"
+    printf 'ADDRESS="%s"\nMTU="%s"\n' "$_addr_ok" "${_mtu:-$MTU_DEFAULT}" > "$IFACE_ENV.new"
+
+    for _f in "$CONF" "$IFACE_ENV"; do
+        if [ ! -f "$_f" ] || [ "$(file_hash "$_f")" != "$(file_hash "$_f.new")" ]; then
+            CONFIG_CHANGED=1
+        fi
+        mv -f "$_f.new" "$_f"
+    done
+    rm -f "$AWG_DIR/awg0.addr" "$AWG_DIR/awg0.dns"   # pre-2.0.0 leftovers
+    log_msg "Config saved"
+    return 0
 }
 
-# Map a GeoSite list name to its path under itdoginfo/allow-domains. Most
-# names are per-service domain lists (Services/<svc>.lst); a few are curated
-# domain categories or country bundles that live under their own top-level
-# directories but share the same one-domain-per-line RAW format.
-geosite_list_path(){
+# =============================================================
+# GeoIP / GeoSite lists (github.com/itdoginfo/allow-domains)
+# =============================================================
+
+geosite_path(){
     case "$1" in
         anime|block|geoblock|hodca|news|porn) echo "Categories/$1.lst" ;;
         ru_inside)  echo "Russia/inside-raw.lst" ;;
@@ -281,1409 +506,1306 @@ geosite_list_path(){
     esac
 }
 
-# Download a single GeoSite list into the cache.
-# Source: github.com/itdoginfo/allow-domains (see geosite_list_path for layout)
-download_geosite_service(){
-    local svc="$1"
-    svc=$(echo "$svc" | tr -d ' ' | tr 'A-Z' 'a-z')
-    [ -z "$svc" ] && return 1
-    mkdir -p "$GEO_DIR/services"
-    local list_path
-    list_path=$(geosite_list_path "$svc")
-    local tmp="$GEO_DIR/services/.dl_${svc}.tmp"
-    local attempt=0 http_code rc
-    while [ $attempt -lt 5 ]; do
-        attempt=$((attempt + 1))
-        http_code=$(curl -s -o "$tmp" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
-            --connect-timeout 10 --max-time 30 -L "${ALLOWDOMAINS_BASE}/${list_path}" 2>/dev/null)
-        rc=$?
-        if [ "$rc" -eq 0 ] && [ "$http_code" = "200" ] && [ -s "$tmp" ]; then
-            mv "$tmp" "$GEO_DIR/services/${svc}.txt"
-            return 0
-        fi
-        log_msg "GeoSite $svc attempt $attempt: curl_rc=$rc http_code=${http_code:-none}"
-        # See matching comment in download_geoip_service: failures aren't
-        # tied to a particular file or position in the batch, and a
-        # standalone retest always succeeds -- more independent attempts
-        # matters more here than a longer wait between them.
-        [ $attempt -lt 5 ] && sleep 2
+geoip_file(){ echo "$GEO_DIR/geoip/$1.cidr"; }
+geosite_file(){ echo "$GEO_DIR/services/$1.txt"; }
+
+selected_services(){ # selected_services <setting key>
+    for _s in $(csv_words "$(setting "$1")"); do
+        svc_name "$_s"
+    done | awk 'NF && !seen[$0]++'
+}
+
+# fetch <url> <out>: three direct attempts, then one through the tunnel (the
+# ISP may throttle raw.githubusercontent.com itself). A fresh curl process
+# per attempt matters more than the wait: failures here were anycast edges
+# with a stale cache, and every new connection rolls a new edge.
+fetch(){
+    _f_url=$1 _f_out=$2 _f_try=0 _f_code=""
+    while [ "$_f_try" -lt 3 ]; do
+        _f_try=$((_f_try + 1))
+        _f_code=$(curl -sL -o "$_f_out" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
+            --connect-timeout 10 --max-time 60 "$_f_url" 2>/dev/null)
+        [ "$_f_code" = 200 ] && [ -s "$_f_out" ] && return 0
+        [ "$_f_try" -lt 3 ] && sleep 2
     done
-    # See matching comment in download_geoip_service: fall back to the
-    # tunnel itself if it's already up and every direct attempt failed.
-    if is_running; then
-        http_code=$(curl -s -o "$tmp" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
-            --interface "$IFACE" --connect-timeout 10 --max-time 30 -L "${ALLOWDOMAINS_BASE}/${list_path}" 2>/dev/null)
-        rc=$?
-        if [ "$rc" -eq 0 ] && [ "$http_code" = "200" ] && [ -s "$tmp" ]; then
-            mv "$tmp" "$GEO_DIR/services/${svc}.txt"
-            log_msg "GeoSite $svc: direct download failed, succeeded through tunnel"
+    if iface_exists; then
+        _f_code=$(curl -sL -o "$_f_out" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
+            --interface "$IFACE" --connect-timeout 10 --max-time 60 "$_f_url" 2>/dev/null)
+        if [ "$_f_code" = 200 ] && [ -s "$_f_out" ]; then
+            log_msg "Downloaded through the tunnel (direct failed): $_f_url"
             return 0
         fi
-        log_msg "GeoSite $svc: tunnel fallback also failed: curl_rc=$rc http_code=${http_code:-none}"
     fi
-    rm -f "$tmp"
+    rm -f "$_f_out"
+    log_msg "Download failed (http ${_f_code:-none}): $_f_url"
     return 1
 }
 
-# Download all geo databases (called at install and update)
-download_all_geo(){
-    # Guard against overlapping runs: the web UI's "Update Now" used to
-    # reload on a fixed 60s timer with no visual feedback, so a user could
-    # click it again mid-download thinking the first click didn't register
-    # -- each run then independently reapplies the firewall on completion,
-    # which looks like AmneziaWG spontaneously restarting even though the
-    # tunnel interface/daemon itself is never touched. v1.4.4 disables the
-    # button and polls for real completion instead, but guard here too in
-    # case of a resubmitted form or a second tab.
-    local geo_lock="/tmp/.awg_geo_update_running"
-    if [ -f "$geo_lock" ]; then
-        local lock_pid
-        lock_pid=$(cat "$geo_lock" 2>/dev/null)
-        if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null; then
-            log_msg "Geo update already in progress (pid $lock_pid), skipping duplicate run"
-            return 1
-        fi
-    fi
-    echo $$ > "$geo_lock"
-    trap 'rm -f "$geo_lock"' EXIT
-
-    mkdir -p "$GEO_DIR/geoip" "$GEO_DIR/domains"
-    log_msg "Downloading all geo databases..."
-
-    # The first 1-2 items in each loop below reliably fail while every
-    # later one succeeds -- consistently the SAME first items (whichever
-    # happen to be first in GEOIP_SERVICES/GEOSITE_SERVICES), not a random
-    # subset. That points at a cold local DNS cache for
-    # raw.githubusercontent.com (this function runs rarely enough that any
-    # earlier cached answer has expired) rather than per-file anycast noise.
-    # One throwaway lookup here lets dnsmasq resolve/cache it (or fail over
-    # to a working upstream) before the real, logged attempts start.
-    curl -s -o /dev/null --connect-timeout 5 --max-time 8 "$ALLOWDOMAINS_BASE/" 2>/dev/null
-
-    # Download all GeoIP service CIDR lists
-    local count=0 total=0 ok=0
-    for svc in $GEOIP_SERVICES; do
-        total=$((total + 1))
-    done
-    for svc in $GEOIP_SERVICES; do
-        count=$((count + 1))
-        log_msg "GeoIP: downloading $svc ($count/$total)..."
-        if download_geoip_service "$svc"; then
-            ok=$((ok + 1))
-        else
-            log_msg "WARNING: GeoIP $svc failed"
-        fi
-        update_status
-        # Pace requests to raw.githubusercontent.com. A single standalone
-        # curl to a "failed" file always succeeds -- the file is fine, and
-        # it's not a block -- so this isn't a per-file problem. It only
-        # shows up as an occasional real 404 inside this tight back-to-back
-        # loop across ~36 files, which looks like Fastly's anycast routing
-        # being inconsistent under rapid repeated requests to the same host.
-        sleep 2
-    done
-    log_msg "GeoIP: $ok/$total service lists downloaded"
-
-    # Download all GeoSite service domain lists (cached individually)
-    log_msg "Downloading domain lists (allow-domains)..."
-    update_status
-    local gs_count=0 gs_total=0 gs_ok=0
-    for svc in $GEOSITE_SERVICES; do
-        gs_total=$((gs_total + 1))
-    done
-    for svc in $GEOSITE_SERVICES; do
-        gs_count=$((gs_count + 1))
-        log_msg "GeoSite: downloading $svc ($gs_count/$gs_total)..."
-        if download_geosite_service "$svc"; then
-            gs_ok=$((gs_ok + 1))
-        else
-            log_msg "WARNING: GeoSite $svc failed"
-        fi
-        update_status
-        sleep 2
-    done
-    log_msg "GeoSite: $gs_ok/$gs_total service lists downloaded"
-
-    # Save timestamp
-    date +%s > "$GEO_DIR/.last_update"
-    update_status
-    log_msg "Geo databases updated"
+# Keep only valid IPv4 CIDRs (an HTML block page with HTTP 200 must not
+# poison the ipset).
+filter_cidrs(){
+    awk '{ gsub(/[ \t\r]/, "") }
+        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ {
+            n = split($0, o, /[.\/]/); ok = 1
+            for (i = 1; i <= 4; i++) if (o[i] + 0 > 255) ok = 0
+            if (n == 5 && o[5] + 0 > 32) ok = 0
+            if (ok) print
+        }' "$@"
 }
 
-# Mount AmneziaWG tab into Merlin menu
-mount_menu_tree(){
-    local page="$1"
-    # Unmount first so the copy below always comes from the real underlying
-    # file, not a stale /tmp/menuTree.js left over from a previous session
-    # (/tmp survives across addon updates, only cleared on reboot) or
-    # whatever another addon's own bind mount currently has in place. Across
-    # many install/uninstall/update cycles, sed-patching on top of an
-    # already-patched copy can silently corrupt or drop the anchor line
-    # below, at which point the insert just does nothing -- no error, the
-    # tab just quietly stops appearing.
-    umount /www/require/modules/menuTree.js 2>/dev/null
-    cp /www/require/modules/menuTree.js /tmp/menuTree.js
-    sed -i '/AmneziaWG/d' /tmp/menuTree.js
-    if grep -q 'url: "Advanced_VPN_OpenVPN.asp"' /tmp/menuTree.js; then
-        sed -i "/url: \"Advanced_VPN_OpenVPN.asp\"/a {url: \"$page\", tabName: \"AmneziaWG\"}," /tmp/menuTree.js
+# Keep only plausible domain names (v2fly-style ":@attr" suffixes stripped).
+filter_domains(){
+    awk '{ d = tolower($0); gsub(/[ \t\r]/, "", d); sub(/:@.*$/, "", d); sub(/^\.+/, "", d) }
+        d != "" && d !~ /^#/ && d ~ /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/ { print d }' "$@"
+}
+
+geo_download_one(){ # geo_download_one geoip|geosite <svc>
+    if [ "$1" = geoip ]; then
+        _url="$GEO_BASE_URL/Subnets/IPv4/$2.lst"
+        _dst=$(geoip_file "$2")
     else
-        log_msg "WARNING: menuTree.js anchor not found, AmneziaWG menu tab may not appear"
+        _url="$GEO_BASE_URL/$(geosite_path "$2")"
+        _dst=$(geosite_file "$2")
     fi
-    mount -o bind /tmp/menuTree.js /www/require/modules/menuTree.js
-}
-
-# Bulk-load CIDR file into ipset using restore (much faster than individual adds)
-ipset_load_file(){
-    local file="$1"
-    local setname="$2"
-    [ ! -f "$file" ] && return
-    awk -v s="$setname" '
-        /^[0-9]/ && !/^#/ {
-            gsub(/[[:space:]\r]/, "")
-            if ($0 != "") print "add " s " " $0 " timeout 0"
-        }
-    ' "$file" | run_ipset restore -! 2>/dev/null
-}
-
-# --- Unified firewall setup ---
-
-setup_dns_interception(){
-    local router_ip
-    router_ip=$(get_router_ip)
-    [ -z "$router_ip" ] && router_ip="192.168.1.1"
-    iptables $IPT_W -t nat -I PREROUTING -i br0 -p udp --dport 53 -j DNAT --to "$router_ip"
-    iptables $IPT_W -t nat -I PREROUTING -i br0 -p tcp --dport 53 -j DNAT --to "$router_ip"
-    iptables $IPT_W -I FORWARD -i br0 -p tcp --dport 853 -j REJECT
-    local doh_ip
-    for doh_ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112; do
-        iptables $IPT_W -I FORWARD -i br0 -d "$doh_ip" -p tcp --dport 443 -j REJECT
-        iptables $IPT_W -I FORWARD -i br0 -d "$doh_ip" -p udp --dport 443 -j REJECT
-    done
-    log_msg "DNS interception enabled"
-}
-
-setup_ipv6_block(){
-    local ipv6_svc
-    ipv6_svc=$(nvram_get_safe ipv6_service)
-    [ "$ipv6_svc" = "disabled" ] || [ -z "$ipv6_svc" ] && return 0
-    ip6tables $IPT_W -I FORWARD -i br0 -o "$IFACE" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
-    ip6tables $IPT_W -I FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
-    log_msg "IPv6 leak protection enabled"
-}
-
-cleanup_ipv6_block(){
-    ip6tables $IPT_W -D FORWARD -i br0 -o "$IFACE" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
-    ip6tables $IPT_W -D FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
-}
-
-# QUIC (HTTP/3, UDP/443) does its own MTU discovery independent of TCPMSS
-# clamping (TCP-only). Through a WireGuard-family tunnel the effective path
-# MTU is smaller than the LAN's 1500, and if the resulting ICMP
-# "Fragmentation Needed" never makes it back to the client (common -- ICMP
-# is dropped/filtered in plenty of places along the way), QUIC just
-# blackholes: no error, packets silently dropped, video stalls/never loads.
-# YouTube and other Google properties push QUIC hard, so this is the single
-# most common "YouTube doesn't work over VPN" cause. Reject outbound UDP/443
-# through the tunnel so the browser falls back to plain TCP/TLS instead of
-# retrying into the blackhole.
-setup_quic_block(){
-    iptables $IPT_W -I FORWARD -o "$IFACE" -p udp --dport 443 -j REJECT
-    log_msg "QUIC (UDP/443) blocked over tunnel to force TCP fallback"
-}
-
-cleanup_quic_block(){
-    iptables $IPT_W -D FORWARD -o "$IFACE" -p udp --dport 443 -j REJECT 2>/dev/null
-}
-
-cleanup_firewall(){
-    # Unhook from PREROUTING, flush and delete custom chain
-    iptables $IPT_W -t mangle -D PREROUTING -j "$AWG_CHAIN" 2>/dev/null
-    iptables $IPT_W -t mangle -F "$AWG_CHAIN" 2>/dev/null
-    iptables $IPT_W -t mangle -X "$AWG_CHAIN" 2>/dev/null
-
-    # Remove all ip rules for our table/fwmark
-    local _i=0; while [ $_i -lt 100 ] && ip rule del lookup $RT_TABLE 2>/dev/null; do _i=$((_i+1)); done
-    _i=0; while [ $_i -lt 100 ] && ip rule del fwmark "$FWMARK" 2>/dev/null; do _i=$((_i+1)); done
-
-    # Remove DNS interception rules
-    local router_ip
-    router_ip=$(get_router_ip)
-    [ -z "$router_ip" ] && router_ip="192.168.1.1"
-    iptables $IPT_W -t nat -D PREROUTING -i br0 -p udp --dport 53 -j DNAT --to "$router_ip" 2>/dev/null
-    iptables $IPT_W -t nat -D PREROUTING -i br0 -p tcp --dport 53 -j DNAT --to "$router_ip" 2>/dev/null
-    iptables $IPT_W -D FORWARD -i br0 -p tcp --dport 853 -j REJECT 2>/dev/null
-    local doh_ip
-    for doh_ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112; do
-        iptables $IPT_W -D FORWARD -i br0 -d "$doh_ip" -p tcp --dport 443 -j REJECT 2>/dev/null
-        iptables $IPT_W -D FORWARD -i br0 -d "$doh_ip" -p udp --dport 443 -j REJECT 2>/dev/null
-    done
-
-    # Destroy ipset
-    run_ipset flush "$IPSET_NAME" 2>/dev/null
-    run_ipset destroy "$IPSET_NAME" 2>/dev/null
-
-    # Remove dnsmasq config
-    rm -f "$DNSMASQ_AWG_CONF"
-    [ -f "$DNSMASQ_INCLUDE" ] && sed -i "\|${DNSMASQ_AWG_CONF}|d" "$DNSMASQ_INCLUDE"
-
-    # Remove cron
-    cru d awg_geo_update 2>/dev/null
-    cru d awg_watchdog 2>/dev/null
-
-    cleanup_ipv6_block
-    cleanup_quic_block
-
-    log_msg "Firewall rules cleaned"
-}
-
-# Pre-resolve domains from the generated dnsmasq config to populate the ipset
-# immediately, instead of waiting for real client traffic to trigger it.
-pre_resolve_domains(){
-    [ -f "$DNSMASQ_AWG_CONF" ] || return 0
-    log_msg "Pre-resolving domains to populate ipset..."
-    local bg_count=0
-    awk -F/ '/^ipset=/{for(i=2;i<NF;i++)print $i}' "$DNSMASQ_AWG_CONF" | while read -r domain; do
-        [ -z "$domain" ] && continue
-        nslookup "$domain" 127.0.0.1 >/dev/null 2>&1 &
-        bg_count=$((bg_count + 1))
-        [ $bg_count -ge 10 ] && { wait; bg_count=0; }
-    done
-    wait
-    log_msg "Pre-resolution finished"
-}
-
-# Merlin's own services (opkg hooks, network/wan events, etc.) can trigger a
-# concurrent "service restart_dnsmasq" via nvram rc_service; if ours lands in
-# the middle of that it's silently dropped and our conf-file include never
-# takes effect. Wait for rc_service to go idle, restart, then confirm our
-# include actually made it into the active config before pre-resolving.
-# Ported from advocdiaboly/asuswrt-merlin-amneziawg@8e95d3c (Dmitry Fomin).
-restart_dnsmasq_when_idle(){
-    local i=0
-    while [ -n "$(nvram_get_safe rc_service)" ]; do
-        [ $i -eq 0 ] && log_msg "Deferring dnsmasq restart until rc_service is idle..."
-        [ $i -ge 30 ] && { log_msg "WARNING: rc_service stayed busy, restarting dnsmasq anyway"; break; }
-        sleep 1
-        i=$((i + 1))
-    done
-
-    service restart_dnsmasq >/dev/null 2>&1
-    wait_for_dns 10
-
-    i=0
-    while [ $i -lt 10 ]; do
-        grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_ACTIVE_CONF" 2>/dev/null && break
-        sleep 1
-        i=$((i + 1))
-    done
-    if ! grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_ACTIVE_CONF" 2>/dev/null; then
-        log_msg "WARNING: dnsmasq restart did not apply AmneziaWG domain rules, retrying once"
-        service restart_dnsmasq >/dev/null 2>&1
-        wait_for_dns 10
-    fi
-
-    pre_resolve_domains
-}
-
-setup_firewall(){
-    cleanup_firewall
-
-    # Re-add right after cleanup_firewall (which just removed them) so every
-    # caller of setup_firewall -- do_start, awgsaveconf, awgupdategeo,
-    # firewall_restart -- gets these consistently, instead of relying on
-    # each call site to remember to re-add them afterward.
-    setup_ipv6_block
-    setup_quic_block
-
-    local default_policy=$(get_setting awg_default_policy)
-    [ -z "$default_policy" ] && default_policy="direct"
-    local has_geo=false
-
-    # --- Create ipset ---
-    local ipset_err
-    ipset_err=$(run_ipset create "$IPSET_NAME" hash:net family inet hashsize 4096 maxelem 131072 timeout 86400 2>&1)
-    if ! run_ipset list "$IPSET_NAME" >/dev/null 2>&1; then
-        log_msg "ERROR: ipset $IPSET_NAME creation failed, geo routing disabled: ${ipset_err:-no output}"
-        case "$ipset_err" in
-            *LIBIPSET_*|*"version \`"*)
-                log_msg "HINT: ipset/libipset version mismatch -- try: opkg install --force-reinstall ipset libipset"
-                ;;
-        esac
-        has_geo=false
-    fi
-
-    # --- Load GeoIP subnets into ipset (bulk) ---
-    local ip_count=0
-    for f in "$GEO_DIR"/geoip/*.cidr; do
-        [ ! -f "$f" ] && continue
-        ipset_load_file "$f" "$IPSET_NAME"
-        ip_count=$((ip_count + $(wc -l < "$f")))
-    done
-
-    # Check ipset fill level
-    local ipset_entries
-    ipset_entries=$(run_ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/Number of entries/{print $NF}')
-    [ -n "$ipset_entries" ] && [ "$ipset_entries" -ge 131072 ] 2>/dev/null && \
-        log_msg "WARNING: ipset $IPSET_NAME full ($ipset_entries/131072), some geo routes may be missing"
-
-    # --- Select GeoSite domain lists from the cache (allow-domains) ---
-    local geosite_services=$(get_setting awg_geosite_services)
-    if [ -n "$geosite_services" ]; then
-        mkdir -p "$GEO_DIR/domains"
-        rm -f "$GEO_DIR/domains/geosite_"*.txt
-        for svc in $(echo "$geosite_services" | tr ',' ' '); do
-            svc=$(echo "$svc" | tr -d ' ' | tr 'A-Z' 'a-z')
-            [ -z "$svc" ] && continue
-            if [ -f "$GEO_DIR/services/${svc}.txt" ]; then
-                cp "$GEO_DIR/services/${svc}.txt" "$GEO_DIR/domains/geosite_${svc}.txt"
-            else
-                log_msg "WARNING: GeoSite list '$svc' not cached, click Update Now"
-            fi
-        done
-    fi
-
-    # --- Save custom domains/IPs ---
-    local custom_domains=$(get_setting awg_geo_custom_domains)
-    if [ -n "$custom_domains" ]; then
-        mkdir -p "$GEO_DIR/domains"
-        echo "$custom_domains" | tr ',' '\n' > "$GEO_DIR/domains/custom.txt"
-    fi
-    local custom_ips=$(get_setting awg_geo_custom_ips)
-    if [ -n "$custom_ips" ]; then
-        mkdir -p "$GEO_DIR/geoip"
-        echo "$custom_ips" | tr ',' '\n' | while read -r cidr; do
-            cidr=$(echo "$cidr" | tr -d ' \r')
-            [ -n "$cidr" ] && run_ipset add "$IPSET_NAME" "$cidr" timeout 0 2>/dev/null
-        done
-    fi
-
-    # --- Build dnsmasq config for domain-based routing ---
-    local domain_count=0
-    echo "# AmneziaWG domain routing - auto-generated" > "$DNSMASQ_AWG_CONF"
-    for f in "$GEO_DIR"/domains/*.txt "$GEO_DIR"/domains/*.lst; do
-        [ ! -f "$f" ] && continue
-        local chunk_line="ipset=/"
-        local chunk_count=0
-        while read -r domain; do
-            domain=$(echo "$domain" | tr -d ' \r')
-            [ -z "$domain" ] && continue
-            echo "$domain" | grep -q '^#' && continue
-            domain=$(echo "$domain" | sed 's/^\.//;s/:@[^ ]*$//')
-            echo "$domain" | grep -q '[^a-zA-Z0-9._-]' && continue
-            chunk_line="${chunk_line}${domain}/"
-            chunk_count=$((chunk_count + 1))
-            domain_count=$((domain_count + 1))
-            if [ $chunk_count -ge 20 ]; then
-                echo "${chunk_line}${IPSET_NAME}" >> "$DNSMASQ_AWG_CONF"
-                chunk_line="ipset=/"
-                chunk_count=0
-            fi
-        done < "$f"
-        [ $chunk_count -gt 0 ] && echo "${chunk_line}${IPSET_NAME}" >> "$DNSMASQ_AWG_CONF"
-    done
-
-    # Add conf-file include to dnsmasq (idempotent)
-    if [ $domain_count -gt 0 ]; then
-        if ! grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-            echo "conf-file=$DNSMASQ_AWG_CONF" >> "$DNSMASQ_INCLUDE"
-        fi
-    fi
-
-    # --- Create custom chain in mangle table ---
-    iptables $IPT_W -t mangle -N "$AWG_CHAIN" 2>/dev/null || iptables $IPT_W -t mangle -F "$AWG_CHAIN"
-
-    # --- Exclusion rules (evaluated first) ---
-    local lan_net
-    lan_net=$(get_lan_net)
-    local endpoint
-    endpoint=$(get_endpoint)
-
-    iptables $IPT_W -t mangle -A "$AWG_CHAIN" -m addrtype --dst-type LOCAL -j RETURN
-    [ -n "$lan_net" ] && iptables $IPT_W -t mangle -A "$AWG_CHAIN" -d "$lan_net" -j RETURN
-    iptables $IPT_W -t mangle -A "$AWG_CHAIN" -p udp -m multiport --dports 67,68,123 -j RETURN
-    iptables $IPT_W -t mangle -A "$AWG_CHAIN" -d 224.0.0.0/4 -j RETURN
-    [ -n "$endpoint" ] && iptables $IPT_W -t mangle -A "$AWG_CHAIN" -d "$endpoint" -j RETURN
-
-    # --- Per-device rules (two passes for correct ordering) ---
-    save_clients
-    if [ -f "$CLIENTS_FILE" ] && [ -s "$CLIENTS_FILE" ]; then
-
-        # Pass 1: "direct" exclusions (RETURN rules must come before MARK rules)
-        while IFS=',' read -r dev_id name policy mac || [ -n "$dev_id" ]; do
-            dev_id=$(echo "$dev_id" | tr -d ' ')
-            policy=$(echo "$policy" | tr -d ' ')
-            mac=$(echo "$mac" | tr -d ' ')
-            [ -z "$dev_id" ] && continue
-            [ "$policy" != "direct" ] && continue
-
-            if [ "$default_policy" != "direct" ]; then
-                if [ -n "$mac" ]; then
-                    iptables $IPT_W -t mangle -A "$AWG_CHAIN" -m mac --mac-source "$mac" -j RETURN
-                else
-                    ip rule add from "$dev_id" lookup main prio 97
-                fi
-                log_msg "Route: $dev_id ($name) -> Direct (excluded)"
-            else
-                log_msg "Route: $dev_id ($name) -> Direct"
-            fi
-        done < "$CLIENTS_FILE"
-
-        # Pass 2: vpn_all and vpn_geo rules
-        while IFS=',' read -r dev_id name policy mac || [ -n "$dev_id" ]; do
-            dev_id=$(echo "$dev_id" | tr -d ' ')
-            policy=$(echo "$policy" | tr -d ' ')
-            mac=$(echo "$mac" | tr -d ' ')
-            [ -z "$dev_id" ] && continue
-
-            case "$policy" in
-                vpn_all)
-                    if [ -n "$mac" ]; then
-                        iptables $IPT_W -t mangle -A "$AWG_CHAIN" -m mac --mac-source "$mac" -j MARK --set-mark "$FWMARK"
-                    else
-                        ip rule add from "$dev_id" lookup $RT_TABLE prio 99
-                    fi
-                    log_msg "Route: $dev_id ($name) -> VPN (all)"
-                    ;;
-                vpn_geo)
-                    if run_ipset list "$IPSET_NAME" >/dev/null 2>&1; then
-                        if [ -n "$mac" ]; then
-                            iptables $IPT_W -t mangle -A "$AWG_CHAIN" -m mac --mac-source "$mac" \
-                                -m set --match-set "$IPSET_NAME" dst -j MARK --set-mark "$FWMARK"
-                        else
-                            iptables $IPT_W -t mangle -A "$AWG_CHAIN" -s "$dev_id" \
-                                -m set --match-set "$IPSET_NAME" dst -j MARK --set-mark "$FWMARK"
-                        fi
-                        has_geo=true
-                        log_msg "Route: $dev_id ($name) -> VPN (geo)"
-                    else
-                        log_msg "WARNING: ipset missing, skipping geo for $dev_id ($name)"
-                    fi
-                    ;;
-            esac
-        done < "$CLIENTS_FILE"
-    fi
-
-    # --- Default policy (last rules in chain) ---
-    case "$default_policy" in
-        vpn_all)
-            iptables $IPT_W -t mangle -A "$AWG_CHAIN" -j MARK --set-mark "$FWMARK"
-            log_msg "Default: all -> VPN"
-            ;;
-        vpn_geo)
-            if run_ipset list "$IPSET_NAME" >/dev/null 2>&1; then
-                iptables $IPT_W -t mangle -A "$AWG_CHAIN" \
-                    -m set --match-set "$IPSET_NAME" dst -j MARK --set-mark "$FWMARK"
-                has_geo=true
-                log_msg "Default: geo -> VPN"
-            else
-                log_msg "WARNING: ipset missing, geo default policy not applied"
-            fi
-            ;;
-        direct|*)
-            log_msg "Default: direct"
-            ;;
-    esac
-
-    # --- Hook chain into PREROUTING ---
-    iptables $IPT_W -t mangle -C PREROUTING -j "$AWG_CHAIN" 2>/dev/null || \
-        iptables $IPT_W -t mangle -A PREROUTING -j "$AWG_CHAIN"
-
-    # --- Single fwmark rule for all marked traffic ---
-    ip rule add fwmark "$FWMARK" lookup $RT_TABLE prio 98
-
-    # --- Force DNS through dnsmasq whenever VPN is active ---
-    if [ "$default_policy" != "direct" ] || [ "$has_geo" = true ]; then
-        setup_dns_interception
-    fi
-
-    # --- Restart dnsmasq if geo active (deferred until Merlin's rc_service is idle) ---
-    if [ $domain_count -gt 0 ] || [ "$has_geo" = true ]; then
-        restart_dnsmasq_when_idle &
-    fi
-
-    # --- Always flush conntrack so devices reconnect through VPN ---
-    flush_conntrack
-
-    # --- Setup cron ---
-    if [ "$(get_setting awg_geo_autoupdate)" = "1" ]; then
-        cru a awg_geo_update "0 4 * * * '$ADDON_DIR/amneziawg.sh' update_geo"
-    fi
-
-    log_msg "Firewall configured: $ip_count IPs, $domain_count domains"
-}
-
-save_clients(){
-    local clients=$(get_setting awg_clients)
-    if [ -n "$clients" ]; then
-        echo "$clients" | tr ';' '\n' > "$CLIENTS_FILE"
-    else
-        > "$CLIENTS_FILE"
-    fi
-}
-
-# Check if geo databases exist locally
-geo_available(){
-    [ -d "$GEO_DIR/geoip" ] && [ -n "$(ls "$GEO_DIR/geoip/"*.cidr 2>/dev/null)" ]
-}
-
-update_geo_if_needed(){
-    if ! geo_available; then
-        log_msg "WARNING: Geo databases not downloaded. Use Update Now in web UI."
-    fi
-}
-
-# Force re-download all geo databases
-update_geo_lists(){
-    download_all_geo
-}
-
-# --- Validation helpers ---
-
-validate_wgkey(){
-    echo "$1" | grep -qE '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$' && return 0
-    log_msg "ERROR: Invalid WireGuard key"
-    return 1
-}
-
-validate_endpoint(){
-    local host port
-    port="${1##*:}"
-    host="${1%:*}"
-    echo "$port" | grep -qE '^[0-9]+$' || { log_msg "ERROR: Invalid endpoint port: $1"; return 1; }
-    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] 2>/dev/null || { log_msg "ERROR: Endpoint port out of range: $port"; return 1; }
-    [ -n "$host" ] || { log_msg "ERROR: Empty endpoint host"; return 1; }
-    return 0
-}
-
-validate_port(){
-    echo "$1" | grep -qE '^[0-9]+$' || return 1
-    [ "$1" -ge 1 ] && [ "$1" -le 65535 ] 2>/dev/null || return 1
-    return 0
-}
-
-# Ported from advocdiaboly/asuswrt-merlin-amneziawg@1e3ea05 (Dmitry Fomin):
-# reject values above UINT32_MAX so a malformed setting can't produce a
-# config value amneziawg-go/awg would silently truncate or misparse.
-validate_uint(){
-    echo "$1" | grep -qE '^[0-9]+$' || return 1
-    [ "$1" -le 4294967295 ] 2>/dev/null || return 1
-    return 0
-}
-
-# Accepts a single uint or a "min-max" range (start <= end). Used for H1-H4
-# and the AmneziaWG 3.0 timing/padding fields, which all share this syntax.
-# Ported from upstream r0otx@f7cd46a (PR #8, ayuckhulk/ranges-support-for-h1-h4);
-# UINT32_MAX bound ported from advocdiaboly/asuswrt-merlin-amneziawg@1e3ea05 (Dmitry Fomin).
-validate_range(){
-    echo "$1" | grep -qE '^[0-9]+(-[0-9]+)?$' || return 1
-    case "$1" in
-        *-*)
-            local start=${1%-*} end=${1#*-}
-            [ "$start" -le "$end" ] || return 1
-            [ "$end" -le 4294967295 ] 2>/dev/null || return 1
-            ;;
-        *)
-            [ "$1" -le 4294967295 ] 2>/dev/null || return 1
-            ;;
-    esac
-    return 0
-}
-
-validate_header(){
-    validate_range "$1"
-}
-
-validate_ip(){
-    echo "$1" | grep -qE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || return 1
-    return 0
-}
-
-# --- Generate awg0.conf ---
-
-generate_config(){
-    mkdir -p "$AWG_DIR"
-
-    local privkey=$(get_setting awg_privatekey)
-    local listenport=$(get_setting awg_listenport)
-    local jc=$(get_setting awg_jc)
-    local jmin=$(get_setting awg_jmin)
-    local jmax=$(get_setting awg_jmax)
-    local s1=$(get_setting awg_s1)
-    local s2=$(get_setting awg_s2)
-    local s3=$(get_setting awg_s3)
-    local s4=$(get_setting awg_s4)
-    local h1=$(get_setting awg_h1)
-    local h2=$(get_setting awg_h2)
-    local h3=$(get_setting awg_h3)
-    local h4=$(get_setting awg_h4)
-
-    # --- AmneziaWG 3.0 (header protection) ---
-    local header_protection_key=$(get_setting awg_header_protection_key)
-    local content_padding=$(get_setting awg_content_padding)
-    local rekey_after=$(get_setting awg_rekey_after)
-    local rekey_timeout=$(get_setting awg_rekey_timeout)
-    local reject_after=$(get_setting awg_reject_after)
-    local keepalive_timeout=$(get_setting awg_keepalive_timeout)
-    local max_handshake_attempts=$(get_setting awg_max_handshake_attempts)
-
-    # I1-I5 from base64-encoded setting
-    local i1="" i2="" i3="" i4="" i5=""
-    local initdata=$(get_setting awg_initdata)
-    if [ -n "$initdata" ]; then
-        # custom_settings.txt round-trips through Merlin's own nvram-backed
-        # storage, which has been observed to introduce stray characters
-        # (embedded spaces/newlines) into otherwise-valid base64 -- strict
-        # decoders (GNU base64 without --ignore-garbage) then refuse the
-        # whole string. Strip anything outside the base64 alphabet up front
-        # so a decode failure means the decoder is genuinely missing, not
-        # that one stray byte poisoned an otherwise-fine string.
-        local clean_initdata
-        clean_initdata=$(echo "$initdata" | tr -dc 'A-Za-z0-9+/=')
-        if [ "$clean_initdata" != "$initdata" ]; then
-            log_msg "initdata contained non-base64 characters, stripped before decoding (len ${#initdata} -> ${#clean_initdata})"
-        fi
-        # `coreutils-base64`'s real binary is /opt/libexec/base64-coreutils;
-        # opkg is supposed to symlink it onto PATH as /opt/bin/base64 via its
-        # "Alternatives" control field, but older/lighter opkg builds (e.g.
-        # a plain opkg-cl without alternatives support) silently ignore that
-        # field, so the package installs "successfully" while `base64` never
-        # actually becomes runnable. Repair the symlink ourselves if we can,
-        # and try the libexec binary directly regardless.
-        if [ -x /opt/libexec/base64-coreutils ] && [ ! -e /opt/bin/base64 ]; then
-            ln -sf /opt/libexec/base64-coreutils /opt/bin/base64 2>/dev/null && \
-                log_msg "Repaired missing /opt/bin/base64 -> /opt/libexec/base64-coreutils symlink"
-        fi
-        local decoded=""
-        for _b64 in base64 /opt/libexec/base64-coreutils; do
-            command -v "$_b64" >/dev/null 2>&1 || [ -x "$_b64" ] || continue
-            decoded=$(echo "$clean_initdata" | "$_b64" -d -i 2>/dev/null)
-            [ -z "$decoded" ] && decoded=$(echo "$clean_initdata" | "$_b64" -d 2>/dev/null)
-            [ -n "$decoded" ] && break
-        done
-        # Ported from advocdiaboly/asuswrt-merlin-amneziawg@fbf595e (Dmitry Fomin):
-        # fall back to openssl if base64 isn't on PATH (varies across Merlin/Entware builds).
-        if [ -z "$decoded" ] && command -v openssl >/dev/null 2>&1; then
-            decoded=$(echo "$clean_initdata" | openssl enc -base64 -d -A 2>/dev/null)
-        fi
-        # Neither a standalone `base64` nor `openssl` is guaranteed to be
-        # installed (Entware packages, both optional). busybox itself is
-        # always present since it *is* the userspace on this firmware, and
-        # its multi-call binary frequently has the base64 applet built in
-        # even when it isn't symlinked onto PATH as a separate command.
-        if [ -z "$decoded" ] && command -v busybox >/dev/null 2>&1; then
-            decoded=$(echo "$clean_initdata" | busybox base64 -d 2>/dev/null)
-        fi
-        # Self-heal once per boot if nothing above worked (e.g. neither
-        # coreutils-base64 nor openssl-util is installed at all yet). This
-        # attempt is logged, unlike postinst's old attempt (removed in
-        # v1.3.6) -- whose stdout only ever reached the interactive opkg
-        # session, never the persistent log.
-        if [ -z "$decoded" ] && [ -f /tmp/.awg_base64_install_tried ]; then
-            log_msg "base64 decoder still unavailable (auto-install already attempted this boot -- reboot or run 'opkg install openssl-util' manually to retry)"
-        elif [ -z "$decoded" ]; then
-            # `opkg` itself may be a shell function/alias defined only in an
-            # interactive login profile (not inherited by this non-
-            # interactive script) rather than a real PATH entry -- also try
-            # opkg-cl and known absolute Entware locations before giving up.
-            local opkg_bin=""
-            for _c in opkg opkg-cl; do
-                command -v "$_c" >/dev/null 2>&1 && { opkg_bin="$_c"; break; }
-            done
-            if [ -z "$opkg_bin" ]; then
-                for _p in /opt/bin/opkg /opt/bin/opkg-cl /opt/sbin/opkg /opt/sbin/opkg-cl; do
-                    [ -x "$_p" ] && { opkg_bin="$_p"; break; }
-                done
-            fi
-            if [ -n "$opkg_bin" ]; then
-                touch /tmp/.awg_base64_install_tried
-                # openssl-util installs a plain /opt/bin/openssl with no
-                # Alternatives indirection, so prefer it over
-                # coreutils-base64 -- more likely to actually end up runnable.
-                log_msg "No base64 decoder available, attempting: $opkg_bin install openssl-util"
-                if "$opkg_bin" install openssl-util >/dev/null 2>&1 || "$opkg_bin" install coreutils-base64 >/dev/null 2>&1; then
-                    log_msg "decoder package installed, retrying I1-I5 decode"
-                    [ -x /opt/libexec/base64-coreutils ] && [ ! -e /opt/bin/base64 ] && \
-                        ln -sf /opt/libexec/base64-coreutils /opt/bin/base64 2>/dev/null
-                    command -v openssl >/dev/null 2>&1 && decoded=$(echo "$clean_initdata" | openssl enc -base64 -d -A 2>/dev/null)
-                    for _b64 in base64 /opt/libexec/base64-coreutils; do
-                        [ -n "$decoded" ] && break
-                        command -v "$_b64" >/dev/null 2>&1 || [ -x "$_b64" ] || continue
-                        decoded=$(echo "$clean_initdata" | "$_b64" -d -i 2>/dev/null)
-                        [ -z "$decoded" ] && decoded=$(echo "$clean_initdata" | "$_b64" -d 2>/dev/null)
-                    done
-                else
-                    log_msg "ERROR: $opkg_bin install openssl-util/coreutils-base64 failed -- check internet/opkg feed"
-                fi
-            else
-                log_msg "ERROR: opkg/opkg-cl not found (PATH=$PATH), cannot auto-install a base64 decoder"
-            fi
-        fi
-        if [ -n "$decoded" ]; then
-            i1=$(echo "$decoded" | awk '/^I1 /{sub(/^[^=]+=[ ]?/,"");print;exit}')
-            i2=$(echo "$decoded" | awk '/^I2 /{sub(/^[^=]+=[ ]?/,"");print;exit}')
-            i3=$(echo "$decoded" | awk '/^I3 /{sub(/^[^=]+=[ ]?/,"");print;exit}')
-            i4=$(echo "$decoded" | awk '/^I4 /{sub(/^[^=]+=[ ]?/,"");print;exit}')
-            i5=$(echo "$decoded" | awk '/^I5 /{sub(/^[^=]+=[ ]?/,"");print;exit}')
-        else
-            log_msg "ERROR: Failed to decode I1-I5 initdata (tried base64, /opt/libexec/base64-coreutils, openssl, busybox base64 -- len=${#initdata} clean_len=${#clean_initdata} prefix='$(echo "$clean_initdata" | cut -c1-12)...')"
-        fi
-    fi
-
-    local peer_pubkey=$(get_setting awg_peer_pubkey)
-    local peer_psk=$(get_setting awg_peer_psk)
-    local peer_endpoint=$(get_setting awg_peer_endpoint)
-    local peer_allowedips=$(get_setting awg_peer_allowedips | sed 's/,[[:space:]]*$//;s/,/, /g')
-    local peer_keepalive=$(get_setting awg_peer_keepalive)
-
-    if [ -z "$privkey" ] || [ -z "$peer_pubkey" ] || [ -z "$peer_endpoint" ]; then
-        log_msg "ERROR: Missing required config"
+    mkdir -p "${_dst%/*}"
+    fetch "$_url" "$_dst.dl" || return 1
+    if [ "$1" = geoip ]; then filter_cidrs "$_dst.dl" > "$_dst.tmp"; else filter_domains "$_dst.dl" > "$_dst.tmp"; fi
+    rm -f "$_dst.dl"
+    if [ ! -s "$_dst.tmp" ]; then
+        rm -f "$_dst.tmp"
+        log_msg "WARNING: $1 list '$2' downloaded but contained no usable entries"
         return 1
     fi
-    validate_wgkey "$privkey" || return 1
-    validate_wgkey "$peer_pubkey" || return 1
-    [ -n "$peer_psk" ] && { validate_wgkey "$peer_psk" || return 1; }
-    validate_endpoint "$peer_endpoint" || return 1
-    [ -n "$listenport" ] && { validate_port "$listenport" || { log_msg "ERROR: Invalid listen port: $listenport"; return 1; }; }
-    [ -n "$jc" ] && { validate_uint "$jc" || { log_msg "ERROR: Invalid Jc: $jc"; return 1; }; }
-    [ -n "$jmin" ] && { validate_uint "$jmin" || { log_msg "ERROR: Invalid Jmin: $jmin"; return 1; }; }
-    [ -n "$jmax" ] && { validate_uint "$jmax" || { log_msg "ERROR: Invalid Jmax: $jmax"; return 1; }; }
-    [ -n "$s1" ] && { validate_uint "$s1" || { log_msg "ERROR: Invalid S1: $s1"; return 1; }; }
-    [ -n "$s2" ] && { validate_uint "$s2" || { log_msg "ERROR: Invalid S2: $s2"; return 1; }; }
-    [ -n "$s3" ] && { validate_uint "$s3" || { log_msg "ERROR: Invalid S3: $s3"; return 1; }; }
-    [ -n "$s4" ] && { validate_uint "$s4" || { log_msg "ERROR: Invalid S4: $s4"; return 1; }; }
-    [ -n "$h1" ] && { validate_header "$h1" || { log_msg "ERROR: Invalid H1: $h1"; return 1; }; }
-    [ -n "$h2" ] && { validate_header "$h2" || { log_msg "ERROR: Invalid H2: $h2"; return 1; }; }
-    [ -n "$h3" ] && { validate_header "$h3" || { log_msg "ERROR: Invalid H3: $h3"; return 1; }; }
-    [ -n "$h4" ] && { validate_header "$h4" || { log_msg "ERROR: Invalid H4: $h4"; return 1; }; }
-    [ -n "$header_protection_key" ] && { validate_wgkey "$header_protection_key" || return 1; }
-
-    # amneziawg-go rejects the whole config if HeaderProtectionKey is set and
-    # any Sx padding is below HeaderCipherNonceSize (12 bytes) -- a value
-    # perfectly valid for AmneziaWG 2.0-only (no header protection) but a
-    # hard failure once a 3.0 HeaderProtectionKey is present. Some config
-    # providers hand out 2.0-style S1-S4 alongside 3.0 header-protection
-    # fields, producing exactly this combination. Clamp up rather than fail
-    # the whole tunnel over a padding-length technicality.
-    if [ -n "$header_protection_key" ]; then
-        [ -n "$s1" ] && [ "$s1" -lt 12 ] && { log_msg "WARNING: S1=$s1 too small for HeaderProtectionKey, clamped to 12"; s1=12; }
-        [ -n "$s2" ] && [ "$s2" -lt 12 ] && { log_msg "WARNING: S2=$s2 too small for HeaderProtectionKey, clamped to 12"; s2=12; }
-        [ -n "$s3" ] && [ "$s3" -lt 12 ] && { log_msg "WARNING: S3=$s3 too small for HeaderProtectionKey, clamped to 12"; s3=12; }
-        [ -n "$s4" ] && [ "$s4" -lt 12 ] && { log_msg "WARNING: S4=$s4 too small for HeaderProtectionKey, clamped to 12"; s4=12; }
-    fi
-    [ -n "$content_padding" ] && { validate_range "$content_padding" || { log_msg "ERROR: Invalid ContentPaddingAddition: $content_padding"; return 1; }; }
-    [ -n "$rekey_after" ] && { validate_range "$rekey_after" || { log_msg "ERROR: Invalid RekeyAfterTime: $rekey_after"; return 1; }; }
-    [ -n "$rekey_timeout" ] && { validate_range "$rekey_timeout" || { log_msg "ERROR: Invalid RekeyTimeout: $rekey_timeout"; return 1; }; }
-    [ -n "$reject_after" ] && { validate_range "$reject_after" || { log_msg "ERROR: Invalid RejectAfterTime: $reject_after"; return 1; }; }
-    [ -n "$keepalive_timeout" ] && { validate_range "$keepalive_timeout" || { log_msg "ERROR: Invalid KeepaliveTimeout: $keepalive_timeout"; return 1; }; }
-    [ -n "$max_handshake_attempts" ] && { validate_range "$max_handshake_attempts" || { log_msg "ERROR: Invalid MaxHandshakeAttempts: $max_handshake_attempts"; return 1; }; }
-
-    {
-        echo "[Interface]"
-        echo "PrivateKey = $privkey"
-        [ -n "$listenport" ] && echo "ListenPort = $listenport"
-        [ -n "$jc" ] && echo "Jc = $jc"
-        [ -n "$jmin" ] && echo "Jmin = $jmin"
-        [ -n "$jmax" ] && echo "Jmax = $jmax"
-        [ -n "$s1" ] && echo "S1 = $s1"
-        [ -n "$s2" ] && echo "S2 = $s2"
-        [ -n "$s3" ] && echo "S3 = $s3"
-        [ -n "$s4" ] && echo "S4 = $s4"
-        [ -n "$h1" ] && echo "H1 = $h1"
-        [ -n "$h2" ] && echo "H2 = $h2"
-        [ -n "$h3" ] && echo "H3 = $h3"
-        [ -n "$h4" ] && echo "H4 = $h4"
-        [ -n "$i1" ] && echo "I1 = $i1"
-        [ -n "$i2" ] && echo "I2 = $i2"
-        [ -n "$i3" ] && echo "I3 = $i3"
-        [ -n "$i4" ] && echo "I4 = $i4"
-        [ -n "$i5" ] && echo "I5 = $i5"
-        [ -n "$header_protection_key" ] && echo "HeaderProtectionKey = $header_protection_key"
-        [ -n "$content_padding" ] && echo "ContentPaddingAddition = $content_padding"
-        [ -n "$rekey_after" ] && echo "RekeyAfterTime = $rekey_after"
-        [ -n "$rekey_timeout" ] && echo "RekeyTimeout = $rekey_timeout"
-        [ -n "$reject_after" ] && echo "RejectAfterTime = $reject_after"
-        [ -n "$keepalive_timeout" ] && echo "KeepaliveTimeout = $keepalive_timeout"
-        [ -n "$max_handshake_attempts" ] && echo "MaxHandshakeAttempts = $max_handshake_attempts"
-        echo ""
-        echo "[Peer]"
-        echo "PublicKey = $peer_pubkey"
-        [ -n "$peer_psk" ] && echo "PresharedKey = $peer_psk"
-        [ -n "$peer_endpoint" ] && echo "Endpoint = $peer_endpoint"
-        echo "AllowedIPs = ${peer_allowedips:-0.0.0.0/0}"
-        [ -n "$peer_keepalive" ] && echo "PersistentKeepalive = $peer_keepalive"
-    } > "$CONF"
-
-    chmod 600 "$CONF"
-
-    local address=$(get_setting awg_address)
-    [ -n "$address" ] && echo "$address" > "$AWG_DIR/awg0.addr"
-    local dns=$(get_setting awg_dns)
-    [ -n "$dns" ] && echo "$dns" > "$AWG_DIR/awg0.dns"
-
-    log_msg "Config saved"
-    return 0
+    mv -f "$_dst.tmp" "$_dst"
 }
 
-# --- Start ---
-
-do_start(){
-    # Skip if update in progress (opkg triggers S99amneziawg start)
-    [ -f /tmp/.awg_no_autostart ] && { log_msg "Start blocked: update in progress"; return 0; }
-
-    if is_running; then
-        log_msg "Already running"
-        update_status
+# geo_update all|missing: download the lists that are currently selected
+# (all of them, or only those not cached yet). Older versions downloaded the
+# whole catalogue (36 files, 2-3 minutes) whatever was selected.
+geo_update(){
+    _mode=${1:-all}
+    if [ -f "$RUN_DIR/geo.lock" ] && kill -0 "$(cat "$RUN_DIR/geo.lock" 2>/dev/null)" 2>/dev/null; then
+        log_msg "Geo update already running, skipped"
         return 0
     fi
+    mypid
+    echo "$MYPID" > "$RUN_DIR/geo.lock"
+    GEO_LOCK_OWNED=1
 
-    # Wait for network to be ready (br0 up with IP), important on boot
-    if ! ip -4 addr show br0 2>/dev/null | grep -q "inet "; then
-        log_msg "Waiting for network (br0)..."
-        wait_for_iface_ip br0 30
-        if ! ip -4 addr show br0 2>/dev/null | grep -q "inet "; then
-            log_msg "ERROR: Network not ready (br0 has no IP after 30s)"
-            return 1
-        fi
-    fi
-
-    acquire_lock || { log_msg "Cannot acquire lock, aborting start"; update_status; return 1; }
-
-    generate_config || { update_status; release_lock; return 1; }
-    [ ! -f "$CONF" ] && { log_msg "ERROR: No config"; update_status; release_lock; return 1; }
-    [ ! -f "$AWG_GO" ] && { log_msg "ERROR: amneziawg-go not found"; update_status; release_lock; return 1; }
-
-    # Ensure TUN device exists
-    modprobe tun 2>/dev/null
-    mkdir -p /dev/net
-    [ ! -c /dev/net/tun ] && mknod /dev/net/tun c 10 200
-    chmod 600 /dev/net/tun
-
-    # Ensure the vanilla in-kernel "wireguard" module never gets delegated
-    # to. It's stock WireGuard (no Jc/Jmin/Jmax/S1-S4/H1-H4/I1-I5 obfuscation
-    # support), not an AmneziaWG-aware module -- if it's loaded,
-    # amneziawg-go's kernel-support probe sees a link type named "wireguard"
-    # and can try to hand the interface to it instead of running its own
-    # userspace loop, silently dropping all obfuscation. Force pure
-    # userspace tun mode every time.
-    if lsmod | grep -q '^wireguard '; then
-        rmmod wireguard 2>/dev/null
-    fi
-    mkdir -p /etc/modprobe.d
-    echo "blacklist wireguard" > /etc/modprobe.d/blacklist-wireguard.conf
-
-    # Start userspace daemon
-    mkdir -p /var/run/amneziawg
-    # Bound Go heap growth. GOGC=20 forces frequent GC cycles; field-tested
-    # (real load: two back-to-back 100MB+ downloads through the tunnel) --
-    # WITHOUT this, amneziawg-go dies with "fatal error: runtime: out of
-    # memory" (a Go heap/virtual-address-space exhaustion on 32-bit ARM
-    # under sustained throughput, not a kernel OOM -- no dmesg trace, no
-    # OOM-killer entry, which is why this was invisible to earlier
-    # diagnosis). Previously this was only applied under ~300MB actual RAM,
-    # on the assumption the risk was model-specific; it reproduces on a
-    # 512MB router too, so scale the limit to actual RAM instead of gating
-    # it off entirely on larger devices.
-    local total_mem_kb mem_limit_mib
-    total_mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
-    mem_limit_mib=200
-    if [ -n "$total_mem_kb" ]; then
-        mem_limit_mib=$((total_mem_kb * 2 / 5 / 1024))
-        [ "$mem_limit_mib" -lt 64 ] && mem_limit_mib=64
-    fi
-    env GOMEMLIMIT="${mem_limit_mib}MiB" GOGC=20 "$AWG_GO" "$IFACE" > /tmp/awg_daemon.log 2>&1 &
-    if ! wait_for_iface "$IFACE" 10; then
-        log_msg "ERROR: amneziawg-go failed to create interface"
-        [ -f /tmp/awg_daemon.log ] && log_msg "Daemon output: $(cat /tmp/awg_daemon.log)"
-        update_status; release_lock; return 1
-    fi
-    log_msg "Userspace daemon started"
-
-    # Configure interface. A freshly (re)created interface -- especially on
-    # a watchdog-triggered stop+start where the previous instance's teardown
-    # may still be settling at the kernel-module level -- has been observed
-    # to reject the very first setconf with "Protocol not supported" even
-    # though the identical config just worked moments earlier on a clean
-    # start. Retry once after a brief pause before giving up: this is a
-    # transient not-ready condition, not a real incompatibility.
-    local setconf_err setconf_try=0
-    while :; do
-        setconf_try=$((setconf_try + 1))
-        setconf_err=$("$AWG_BIN" setconf "$IFACE" "$CONF" 2>&1)
-        [ $? -eq 0 ] && break
-        if [ $setconf_try -ge 2 ]; then
-            log_msg "ERROR: setconf failed after $setconf_try attempts: ${setconf_err:-no output}"
-            ip link del "$IFACE" 2>/dev/null; update_status; release_lock; return 1
-        fi
-        log_msg "WARNING: setconf attempt $setconf_try failed (${setconf_err:-no output}), retrying"
-        sleep 2
+    _jobs=""
+    for _s in $(selected_services awg_geoip_services); do
+        [ "$_mode" = missing ] && [ -s "$(geoip_file "$_s")" ] && continue
+        _jobs="$_jobs geoip:$_s"
+    done
+    for _s in $(selected_services awg_geosite_services); do
+        [ "$_mode" = missing ] && [ -s "$(geosite_file "$_s")" ] && continue
+        _jobs="$_jobs geosite:$_s"
     done
 
-    [ -f "$AWG_DIR/awg0.addr" ] && ip addr add "$(cat "$AWG_DIR/awg0.addr")" dev "$IFACE"
-    ip link set "$IFACE" mtu 1280
-    ip link set "$IFACE" up
+    _total=0 _ok=0
+    if [ -n "$_jobs" ]; then
+        # Warm the resolver: the first files of a batch used to fail on a
+        # cold dnsmasq cache for raw.githubusercontent.com.
+        _host=${GEO_BASE_URL#*://}; nslookup "${_host%%/*}" 127.0.0.1 >/dev/null 2>&1
+        for _j in $_jobs; do
+            _total=$((_total + 1))
+            log_msg "Geo: downloading ${_j%%:*} ${_j#*:}"
+            geo_download_one "${_j%%:*}" "${_j#*:}" && _ok=$((_ok + 1))
+            status_write
+        done
+        log_msg "Geo: $_ok/$_total lists downloaded"
+    fi
+    date +%s > "$GEO_DIR/.last_update" 2>/dev/null
+    rm -f "$RUN_DIR/geo.lock"
+    GEO_LOCK_OWNED=""
+    [ "$_ok" -eq "$_total" ]
+}
 
-    # Routing table
-    local lan_net gw endpoint
-    lan_net=$(get_lan_net)
-    gw=$(ip route | awk '/^default/{print $3; exit}')
-    endpoint=$(get_endpoint)
-    [ -n "$endpoint" ] && [ -n "$gw" ] && ip route add "$endpoint" via "$gw" 2>/dev/null
-    ip route add 0.0.0.0/1 dev "$IFACE" table $RT_TABLE 2>/dev/null
-    ip route add 128.0.0.0/1 dev "$IFACE" table $RT_TABLE 2>/dev/null
-    [ -n "$lan_net" ] && ip route add "$lan_net" dev br0 table $RT_TABLE 2>/dev/null
+geo_cached_any(){
+    for _f in "$GEO_DIR"/geoip/*.cidr "$GEO_DIR"/services/*.txt; do
+        [ -s "$_f" ] && return 0
+    done
+    return 1
+}
 
-    save_and_set_rp_filter
+# =============================================================
+# ipsets
+# =============================================================
 
-    # Base iptables
-    iptables $IPT_W -I INPUT -i "$IFACE" -j ACCEPT
-    iptables $IPT_W -I FORWARD -i "$IFACE" -j ACCEPT
-    iptables $IPT_W -I FORWARD -o "$IFACE" -j ACCEPT
-    iptables $IPT_W -t mangle -A FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    iptables $IPT_W -t mangle -A FORWARD -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    if [ -n "$lan_net" ]; then
-        iptables $IPT_W -t nat -I POSTROUTING -s "$lan_net" -o "$IFACE" -j MASQUERADE
+run_ipset(){
+    # Merlin's own ipset matches the running kernel; Entware's build has
+    # segfaulted on some routers (glibc/kernel ABI mismatch).
+    if [ -x "$SYS_ROOT/usr/sbin/ipset" ]; then
+        "$SYS_ROOT/usr/sbin/ipset" "$@"
     else
-        iptables $IPT_W -t nat -I POSTROUTING -o "$IFACE" -j MASQUERADE
+        ipset "$@"
     fi
+}
 
-    setup_firewall
+set_exists(){ run_ipset list "$1" -t >/dev/null 2>&1; }
 
-    # Route for router-originated traffic (after setup_firewall which cleans ip rules)
-    local awg_addr
-    awg_addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}')
-    [ -n "$awg_addr" ] && ip rule add from "$awg_addr" lookup $RT_TABLE prio 100
+set_count(){
+    run_ipset list "$1" -t 2>/dev/null | awk '/^Number of entries/{ print $NF; exit }'
+}
 
-    # Watchdog
-    cru a awg_watchdog "*/5 * * * * '$ADDON_DIR/amneziawg.sh' watchdog"
-
-    log_msg "Started, verifying tunnel connectivity..."
-    update_status
-    release_lock
-
-    # Health check: verify tunnel passes traffic, rollback if not
-    local hc_ok=false
-    local hc_try=0
-    while [ $hc_try -lt 30 ]; do
-        if ping -c 1 -W 2 -I "$IFACE" 8.8.8.8 >/dev/null 2>&1; then
-            hc_ok=true
-            break
-        fi
-        hc_try=$((hc_try + 1))
-        sleep 2
-    done
-    if [ "$hc_ok" = true ]; then
-        log_msg "Tunnel verified: traffic passing"
-        update_status
+# Create the sets that do not exist yet. Sets that exist keep their content
+# (dnsmasq-learned addresses survive a firewall re-apply). Sets SET_OK and
+# SET6_OK.
+sets_ensure(){
+    SETS_CREATED=0
+    if ! set_exists "$SET_GEO"; then
+        run_ipset create "$SET_GEO" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null
+    fi
+    if ! set_exists "$SET_DNS"; then
+        _err=$(run_ipset create "$SET_DNS" hash:ip family inet hashsize 1024 maxelem 65536 timeout 86400 2>&1)
+        set_exists "$SET_DNS" && SETS_CREATED=1
+    fi
+    SET_OK=0
+    if set_exists "$SET_GEO" && set_exists "$SET_DNS"; then
+        SET_OK=1
     else
-        log_msg "ERROR: Tunnel not passing traffic after 60s, rolling back to prevent lockout"
-        do_stop 2>/dev/null
-        log_msg "VPN stopped automatically. Check server config and endpoint reachability."
-        update_status
-    fi
-}
-
-# --- Stop ---
-
-do_stop(){
-    acquire_lock || { log_msg "Cannot acquire lock, aborting stop"; return 1; }
-
-    iptables $IPT_W -D INPUT -i "$IFACE" -j ACCEPT 2>/dev/null
-    iptables $IPT_W -D FORWARD -i "$IFACE" -j ACCEPT 2>/dev/null
-    iptables $IPT_W -D FORWARD -o "$IFACE" -j ACCEPT 2>/dev/null
-    cleanup_ipv6_block
-    cleanup_quic_block
-    iptables $IPT_W -t mangle -D FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-    iptables $IPT_W -t mangle -D FORWARD -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-    local lan_net
-    lan_net=$(get_lan_net)
-    [ -n "$lan_net" ] && iptables $IPT_W -t nat -D POSTROUTING -s "$lan_net" -o "$IFACE" -j MASQUERADE 2>/dev/null
-    iptables $IPT_W -t nat -D POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null
-
-    cleanup_firewall
-
-    ip route flush table $RT_TABLE 2>/dev/null
-    local endpoint
-    endpoint=$(get_endpoint)
-    [ -n "$endpoint" ] && ip route del "$endpoint" 2>/dev/null
-
-    restore_rp_filter
-
-    # Stop daemon
-    ip link set "$IFACE" down 2>/dev/null
-    ip link del "$IFACE" 2>/dev/null
-    local awg_pid
-    awg_pid=$(pidof amneziawg-go 2>/dev/null)
-    if [ -n "$awg_pid" ]; then
-        kill "$awg_pid" 2>/dev/null
-        wait_for_pid_exit amneziawg-go 5
-        # Force kill if still alive (crashed/stuck process)
-        pidof amneziawg-go >/dev/null 2>&1 && kill -9 "$(pidof amneziawg-go)" 2>/dev/null
-    fi
-    rm -f /var/run/amneziawg/"$IFACE".sock
-
-    service restart_dnsmasq >/dev/null 2>&1 &
-    wait_for_dns 10
-
-    log_msg "Stopped"
-    update_status
-    release_lock
-}
-
-# --- Status JSON for web UI ---
-
-update_status(){
-    local running=false
-    local pub_key=""
-    local listen_port=""
-    local iface_addr=""
-    local peers_json="[]"
-    local log_text=""
-
-    if is_running; then
-        running=true
-        iface_addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{print $2; exit}')
-        listen_port=$("$AWG_BIN" show "$IFACE" listen-port 2>/dev/null)
-        pub_key=$("$AWG_BIN" show "$IFACE" public-key 2>/dev/null)
-
-        local dump=$("$AWG_BIN" show "$IFACE" dump 2>/dev/null | tail -n +2)
-        if [ -n "$dump" ]; then
-            local p_items=""
-            while IFS='	' read -r pkey psk endpoint aips handshake rx tx keepalive; do
-                local hs_text="never"
-                if [ "$handshake" != "0" ] && [ -n "$handshake" ]; then
-                    local ago=$(( $(date +%s) - handshake ))
-                    if [ $ago -lt 60 ]; then hs_text="${ago}s ago"
-                    elif [ $ago -lt 3600 ]; then hs_text="$(( ago / 60 ))m ago"
-                    else hs_text="$(( ago / 3600 ))h ago"; fi
-                fi
-                local rx_h=$(human_size "${rx:-0}")
-                local tx_h=$(human_size "${tx:-0}")
-                local item="{\"endpoint\":\"${endpoint}\",\"allowed_ips\":\"${aips}\",\"transfer_rx\":\"${rx_h}\",\"transfer_tx\":\"${tx_h}\",\"latest_handshake\":\"${hs_text}\"}"
-                [ -n "$p_items" ] && p_items="${p_items},${item}" || p_items="$item"
-            done <<EOF
-$dump
-EOF
-            peers_json="[${p_items}]"
-        fi
-    fi
-
-    log_text=$(grep "amneziawg" /tmp/syslog.log 2>/dev/null | tail -20 | sed 's/"/\\"/g' | tr '\n' '|' | sed 's/|/\\n/g')
-
-    local default_policy=$(get_setting awg_default_policy)
-    [ -z "$default_policy" ] && default_policy="direct"
-    local clients_data=$(get_setting awg_clients | sed 's/"/\\"/g')
-    local active_rules=$(ip rule show 2>/dev/null | grep -c "lookup $RT_TABLE\|fwmark $FWMARK")
-
-    local ipset_count=0
-    run_ipset list "$IPSET_NAME" -t 2>/dev/null | grep -q "Number of entries" && \
-        ipset_count=$(run_ipset list "$IPSET_NAME" -t 2>/dev/null | awk '/Number of entries/{print $NF}')
-
-    local geo_domains=0
-    [ -f "$DNSMASQ_AWG_CONF" ] && geo_domains=$(grep -c "^ipset=" "$DNSMASQ_AWG_CONF" 2>/dev/null)
-    [ -z "$geo_domains" ] && geo_domains=0
-
-    local geo_downloaded=false
-    geo_available && geo_downloaded=true
-
-    cat > "$STATUS_FILE" << STATUSEOF
-{"running":${running},"version":"${AWG_VERSION}","public_key":"${pub_key}","listen_port":"${listen_port}","interface_addr":"${iface_addr}","peers":${peers_json},"default_policy":"${default_policy}","clients":"${clients_data}","active_rules":${active_rules},"ipset_count":${ipset_count},"geo_domains":${geo_domains},"geo_downloaded":${geo_downloaded},"log":"${log_text}"}
-STATUSEOF
-}
-
-# --- Install/Mount/Uninstall ---
-
-do_install_page(){
-    source /usr/sbin/helper.sh
-    nvram_get_safe rc_support | grep -q am_addons || { log_msg "ERROR: Addons not supported"; return 1; }
-
-    mkdir -p "$ADDON_DIR"
-    [ "$(readlink -f "$0")" != "$(readlink -f "$ADDON_DIR/amneziawg.sh")" ] && cp "$0" "$ADDON_DIR/amneziawg.sh"
-    chmod +x "$ADDON_DIR/amneziawg.sh"
-
-    [ -f "/tmp/amneziawg_page.asp" ] && cp /tmp/amneziawg_page.asp "$ADDON_DIR/amneziawg_page.asp"
-
-    # Clean old page slots before requesting a new one
-    for f in /www/user/user*.asp; do
-        grep -q "AmneziaWG" "$f" 2>/dev/null && rm -f "$f"
-    done
-
-    am_get_webui_page "$ADDON_DIR/amneziawg_page.asp"
-    [ "$am_webui_page" = "none" ] && { log_msg "ERROR: No page slot"; return 1; }
-
-    cp "$ADDON_DIR/amneziawg_page.asp" "/www/user/$am_webui_page"
-    mount_menu_tree "$am_webui_page"
-
-    echo '{"running":false,"peers":[],"log":"Installed."}' > "$STATUS_FILE"
-
-    [ ! -f /jffs/scripts/service-event ] && echo "#!/bin/sh" > /jffs/scripts/service-event && chmod +x /jffs/scripts/service-event
-    if ! grep -q "amneziawg" /jffs/scripts/service-event; then
-        echo 'echo "$2" | grep -q "^awg" && /jffs/addons/amneziawg/amneziawg.sh "service_event" "$1" "$2"' >> /jffs/scripts/service-event
-    fi
-
-    # WAN event hook
-    [ ! -f /jffs/scripts/wan-event ] && echo "#!/bin/sh" > /jffs/scripts/wan-event && chmod +x /jffs/scripts/wan-event
-    if ! grep -q "amneziawg" /jffs/scripts/wan-event; then
-        echo '/jffs/addons/amneziawg/amneziawg.sh wan_event "$1" "$2"  # AmneziaWG' >> /jffs/scripts/wan-event
-    fi
-
-    # Firewall restart hook
-    [ ! -f /jffs/scripts/firewall-start ] && echo "#!/bin/sh" > /jffs/scripts/firewall-start && chmod +x /jffs/scripts/firewall-start
-    if ! grep -q "amneziawg" /jffs/scripts/firewall-start; then
-        echo '/jffs/addons/amneziawg/amneziawg.sh firewall_restart  # AmneziaWG' >> /jffs/scripts/firewall-start
-    fi
-
-    [ ! -f /jffs/scripts/services-start ] && echo "#!/bin/sh" > /jffs/scripts/services-start && chmod +x /jffs/scripts/services-start
-    grep -q "amneziawg" /jffs/scripts/services-start || echo "/jffs/addons/amneziawg/amneziawg.sh mount_ui &" >> /jffs/scripts/services-start
-
-    log_msg "Page installed: $am_webui_page"
-    echo "Installed. Access: VPN > AmneziaWG"
-}
-
-do_mount_ui(){
-    source /usr/sbin/helper.sh
-    # Clean old slots
-    for f in /www/user/user*.asp; do
-        grep -q "AmneziaWG" "$f" 2>/dev/null && rm -f "$f"
-    done
-    am_get_webui_page "$ADDON_DIR/amneziawg_page.asp"
-    if [ "$am_webui_page" != "none" ]; then
-        cp "$ADDON_DIR/amneziawg_page.asp" "/www/user/$am_webui_page"
-        mount_menu_tree "$am_webui_page"
-    fi
-
-    update_status
-
-    if [ "$(get_setting awg_autostart)" = "1" ]; then
-        sleep 10
-        do_start
-    fi
-}
-
-do_uninstall(){
-    do_stop
-
-    [ -f /jffs/scripts/service-event ] && sed -i '/amneziawg/d' /jffs/scripts/service-event
-    [ -f /jffs/scripts/services-start ] && sed -i '/amneziawg/d' /jffs/scripts/services-start
-    [ -f /jffs/scripts/wan-event ] && sed -i '/amneziawg/d' /jffs/scripts/wan-event
-    [ -f /jffs/scripts/firewall-start ] && sed -i '/amneziawg/d' /jffs/scripts/firewall-start
-
-    local page=$(ls /www/user/ 2>/dev/null | while read f; do grep -l "AmneziaWG" "/www/user/$f" 2>/dev/null; done | head -1)
-    [ -n "$page" ] && rm -f "$page"
-    rm -f "$STATUS_FILE" /www/user/domain_categories.htm
-
-    rm -rf "$ADDON_DIR"
-
-    # Same reasoning as mount_menu_tree(): unmount first to work from the
-    # real underlying file, not a possibly-stale /tmp copy.
-    umount /www/require/modules/menuTree.js 2>/dev/null
-    if [ -f /www/require/modules/menuTree.js ]; then
-        cp /www/require/modules/menuTree.js /tmp/menuTree.js
-        sed -i '/AmneziaWG/d' /tmp/menuTree.js
-        mount -o bind /tmp/menuTree.js /www/require/modules/menuTree.js
-    fi
-
-    log_msg "Uninstalled"
-}
-
-# --- Watchdog (called by cron every 5 min) ---
-
-do_watchdog(){
-    # Skip if lock held (another operation in progress)
-    [ -d "$LOCKDIR" ] && return 0
-
-    local reason=""
-    if ! ip link show "$IFACE" >/dev/null 2>&1; then
-        reason="interface $IFACE missing"
-    elif ! pidof amneziawg-go >/dev/null 2>&1; then
-        reason="amneziawg-go process dead"
-    elif ! ping -c 1 -W 5 -I "$IFACE" 8.8.8.8 >/dev/null 2>&1; then
-        reason="tunnel not passing traffic"
-    fi
-
-    if [ -n "$reason" ]; then
-        log_msg "WATCHDOG: $reason, restarting"
-        do_stop 2>/dev/null
-        wait_for_pid_exit amneziawg-go 10
-        do_start
-    fi
-}
-
-# --- Update check ---
-
-check_update(){
-    local repo="stxlvn/asuswrt-merlin-amneziawg"
-    local latest
-    latest=$(curl -sfL --connect-timeout 10 --max-time 15 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -1 | sed 's/.*"v//;s/".*//')
-    if [ -z "$latest" ]; then
-        echo "{\"current\":\"$AWG_VERSION\",\"latest\":\"\",\"update\":false,\"error\":\"Cannot reach GitHub\"}"
-        return
-    fi
-    local update=false
-    [ "$latest" != "$AWG_VERSION" ] && update=true
-    echo "{\"current\":\"$AWG_VERSION\",\"latest\":\"$latest\",\"update\":$update}"
-}
-
-do_update(){
-    log_msg "Updating AmneziaWG..."
-    local repo="stxlvn/asuswrt-merlin-amneziawg"
-    local pkg_arch
-    pkg_arch=$(opkg print-architecture 2>/dev/null | awk '$1=="arch" && $2!="all" {print $2}' | head -1)
-    if [ -z "$pkg_arch" ]; then
-        local arch=$(uname -m)
-        case "$arch" in
-            aarch64) pkg_arch="aarch64-3.10" ;;
-            armv7l)  pkg_arch="armv7-2.6" ;;
-            *) log_msg "ERROR: Unsupported arch: $arch"; return 1 ;;
+        log_msg "ERROR: ipset creation failed, geo routing disabled: ${_err:-no output}"
+        case "$_err" in
+            *LIBIPSET_*|*"version \`"*)
+                log_msg "HINT: ipset/libipset mismatch -- try: opkg install --force-reinstall ipset libipset" ;;
         esac
     fi
-
-    local release_json
-    release_json=$(curl -sfL --connect-timeout 10 --max-time 15 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null)
-    local ipk_url
-    ipk_url=$(echo "$release_json" | grep '"browser_download_url"' | grep "$pkg_arch" | grep '.ipk"' | head -1 | sed 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"//;s/".*//')
-    if [ -z "$ipk_url" ]; then
-        local base_arch=$(echo "$pkg_arch" | sed 's/-.*//')
-        ipk_url=$(echo "$release_json" | grep '"browser_download_url"' | grep "${base_arch}" | grep '.ipk"' | head -1 | sed 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"//;s/".*//')
+    SET6_OK=0
+    if [ "$IPV6_ON" = 1 ]; then
+        set_exists "$SET_DNS6" ||
+            run_ipset create "$SET_DNS6" hash:ip family inet6 hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
+        set_exists "$SET_DNS6" && SET6_OK=1
     fi
-    if [ -z "$ipk_url" ]; then
-        log_msg "ERROR: No package found for $pkg_arch"
-        return 1
-    fi
-
-    local tmp="/tmp/amneziawg_update.ipk"
-    if ! curl -sfL --connect-timeout 10 --max-time 120 "$ipk_url" -o "$tmp"; then
-        log_msg "ERROR: Download failed"
-        return 1
-    fi
-
-    do_stop 2>/dev/null
-    wait_for_pid_exit amneziawg-go 10
-    # Block auto-start during opkg install (S99amneziawg is triggered by opkg)
-    touch /tmp/.awg_no_autostart
-    opkg install "$tmp" || opkg install --force-architecture "$tmp"
-    rm -f "$tmp"
-    # Stop VPN if opkg's init script started it
-    do_stop 2>/dev/null
-    wait_for_pid_exit amneziawg-go 10
-    rm -f /tmp/.awg_no_autostart
-    # Install page from new version
-    /jffs/addons/amneziawg/amneziawg.sh install_page
-    log_msg "Update complete. Start VPN from UI."
-    update_status
 }
 
-do_wan_event(){
-    local wan_if="$1" wan_state="$2"
-    [ "$wan_state" != "connected" ] && return 0
-    if is_running; then
-        log_msg "WAN event: $wan_state on $wan_if, updating endpoint route"
-        local gw endpoint
-        gw=$(ip route | awk '/^default/{print $3; exit}')
-        endpoint=$(get_endpoint)
-        if [ -n "$endpoint" ] && [ -n "$gw" ]; then
-            ip route del "$endpoint" 2>/dev/null
-            ip route add "$endpoint" via "$gw" 2>/dev/null
-            log_msg "Endpoint route updated: $endpoint via $gw"
+sets_destroy(){
+    for _s in "$SET_GEO" "$SET_GEO.tmp" "$SET_DNS" "$SET_DNS6" awg_dst; do
+        run_ipset destroy "$_s" 2>/dev/null
+    done
+}
+
+# Rebuild awg_geo from the selected GeoIP lists + custom IPs in one
+# `ipset restore` into a temp set, then swap it in atomically.
+geo_set_rebuild(){
+    _files=""
+    for _s in $(selected_services awg_geoip_services); do
+        _f=$(geoip_file "$_s")
+        if [ -s "$_f" ]; then
+            _files="$_files $_f"
+        else
+            log_msg "WARNING: GeoIP list '$_s' is not downloaded yet"
         fi
+    done
+    csv_words "$(setting awg_geo_custom_ips)" | tr ' ' '\n' > "$RUN_DIR/custom_ips"
+    run_ipset destroy "$SET_GEO.tmp" 2>/dev/null
+    run_ipset create "$SET_GEO.tmp" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null || return 1
+    # shellcheck disable=SC2086
+    filter_cidrs $_files "$RUN_DIR/custom_ips" | awk -v s="$SET_GEO.tmp" '!seen[$0]++ { print "add " s " " $0 }' |
+        run_ipset restore -! 2>/dev/null
+    run_ipset swap "$SET_GEO.tmp" "$SET_GEO" && run_ipset destroy "$SET_GEO.tmp" 2>/dev/null
+    GEO_CIDRS=$(set_count "$SET_GEO")
+    [ "${GEO_CIDRS:-0}" -ge 131072 ] && log_msg "WARNING: ipset $SET_GEO is full, some GeoIP ranges are missing"
+    return 0
+}
+
+# =============================================================
+# dnsmasq (domain -> ipset)
+# =============================================================
+
+# Build the dnsmasq include from the selected GeoSite lists + custom
+# domains with a single awk pass (older versions forked 4-5 processes per
+# domain, minutes for ru_inside on a router CPU). Also writes the list of
+# domains to pre-resolve. Sets DOMAIN_COUNT.
+dnsmasq_build(){ # dnsmasq_build <out>
+    _files=""
+    for _s in $(selected_services awg_geosite_services); do
+        _f=$(geosite_file "$_s")
+        if [ -s "$_f" ]; then
+            _files="$_files $_f"
+        else
+            log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"
+        fi
+    done
+    csv_words "$(setting awg_geo_custom_domains)" | tr ' ' '\n' > "$RUN_DIR/custom_domains"
+    _sets=$SET_DNS
+    [ "$SET6_OK" = 1 ] && _sets="$SET_DNS,$SET_DNS6"
+    # shellcheck disable=SC2086
+    DOMAIN_COUNT=$(filter_domains "$RUN_DIR/custom_domains" $_files | awk \
+        -v sets="$_sets" -v out="$1" -v pre="$PRERESOLVE_LIST" -v premax="$PRERESOLVE_MAX" '
+        BEGIN { print "# AmneziaWG domain routing, generated" > out; line = ""; k = 0 }
+        !seen[$0]++ {
+            n++
+            if (n <= premax) print $0 > pre
+            line = line "/" $0; k++
+            if (k == 20) { print "ipset=" line "/" sets > out; line = ""; k = 0 }
+        }
+        END {
+            if (k) print "ipset=" line "/" sets > out
+            if (!n) printf "" > pre
+            print n + 0
+        }')
+}
+
+dnsmasq_include_has(){ grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; }
+
+dnsmasq_include_set(){ # 1|0
+    if [ "$1" = 1 ]; then
+        dnsmasq_include_has && return 1
+        mkdir -p "${DNSMASQ_INCLUDE%/*}"
+        echo "conf-file=$DNSMASQ_AWG_CONF" >> "$DNSMASQ_INCLUDE"
+    else
+        dnsmasq_include_has || return 1
+        sed -i "\\|conf-file=$DNSMASQ_AWG_CONF|d" "$DNSMASQ_INCLUDE"
     fi
+    return 0
+}
+
+pre_resolve(){
+    [ -s "$PRERESOLVE_LIST" ] || return 0
+    _n=0
+    while read -r _d; do
+        nslookup "$_d" 127.0.0.1 >/dev/null 2>&1 &
+        _n=$((_n + 1))
+        [ $((_n % 10)) -eq 0 ] && wait
+    done < "$PRERESOLVE_LIST"
+    wait
+    log_msg "Pre-resolved $_n domains into the ipset"
+}
+
+# Merlin's own services can fire a concurrent restart_dnsmasq via
+# rc_service; ours is silently dropped if it lands in the middle of that.
+# Wait for rc_service to go idle, restart, check our include made it in.
+# Ported from advocdiaboly/asuswrt-merlin-amneziawg@8e95d3c (Dmitry Fomin).
+dnsmasq_restart_idle(){
+    _i=0
+    while [ -n "$(nvram_get_safe rc_service)" ] && [ "$_i" -lt 30 ]; do
+        sleep 1
+        _i=$((_i + 1))
+    done
+    service restart_dnsmasq >/dev/null 2>&1
+    wait_for 10 dns_ready
+    if [ -s "$DNSMASQ_AWG_CONF" ] && dnsmasq_include_has &&
+        ! wait_for 10 grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_ACTIVE_CONF"; then
+        log_msg "WARNING: dnsmasq restart did not pick up the domain rules, retrying"
+        service restart_dnsmasq >/dev/null 2>&1
+        wait_for 10 dns_ready
+    fi
+    pre_resolve
+}
+
+# Apply the domain rules with the least disruption: a full dnsmasq restart
+# only when its config changed; a SIGHUP (cache flush, no downtime) when the
+# config is the same but the ipset is new and needs refilling; else nothing.
+dnsmasq_sync(){ # dnsmasq_sync 1|0
+    _changed=0
+    if [ "$1" = 1 ] && [ "$SET_OK" = 1 ]; then
+        dnsmasq_build "$DNSMASQ_AWG_CONF.new"
+    else
+        DOMAIN_COUNT=0
+    fi
+    if [ "${DOMAIN_COUNT:-0}" -gt 0 ]; then
+        if [ "$(file_hash "$DNSMASQ_AWG_CONF")" != "$(file_hash "$DNSMASQ_AWG_CONF.new")" ]; then
+            mv -f "$DNSMASQ_AWG_CONF.new" "$DNSMASQ_AWG_CONF"
+            _changed=1
+        else
+            rm -f "$DNSMASQ_AWG_CONF.new"
+        fi
+        dnsmasq_include_set 1 && _changed=1
+    else
+        rm -f "$DNSMASQ_AWG_CONF.new" "$DNSMASQ_AWG_CONF"
+        dnsmasq_include_set 0 && _changed=1
+    fi
+    if [ "$_changed" = 1 ]; then
+        dnsmasq_restart_idle </dev/null >/dev/null 2>&1 &
+    elif [ "${DOMAIN_COUNT:-0}" -gt 0 ] && [ "$SETS_CREATED" = 1 ]; then
+        killall -HUP dnsmasq 2>/dev/null
+        pre_resolve </dev/null >/dev/null 2>&1 &
+    fi
+}
+
+# =============================================================
+# Firewall
+# All rules live in our own chains; teardown = unhook + flush + delete.
+# =============================================================
+
+ipt_init(){
+    [ -n "$IPT_INIT" ] && return 0
+    IPT_INIT=1
+    # -w (wait for the xtables lock) appeared in iptables 1.4.20; some
+    # Merlin builds still ship 1.4.15, which rejects it outright.
+    IPT_W=""
+    iptables -w 5 -L INPUT -n >/dev/null 2>&1 && IPT_W="-w 5"
+    IP6T=0
+    command -v ip6tables >/dev/null 2>&1 && IP6T=1
+}
+
+ipt(){ iptables $IPT_W "$@"; }
+ip6t(){ [ "$IP6T" = 1 ] && ip6tables $IPT_W "$@"; }
+
+chain_reset(){ # chain_reset <ipt|ip6t> <table> <chain>
+    "$1" -t "$2" -N "$3" 2>/dev/null || "$1" -t "$2" -F "$3"
+}
+
+# hook add|del <ipt|ip6t> <table> <parent> <I|A> <chain> [match...]
+hook(){
+    _ha=$1 _hc=$2 _ht=$3 _hp=$4 _hpos=$5 _hch=$6
+    shift 6
+    if [ "$_ha" = add ]; then
+        "$_hc" -t "$_ht" -C "$_hp" "$@" -j "$_hch" 2>/dev/null ||
+            "$_hc" -t "$_ht" "-$_hpos" "$_hp" "$@" -j "$_hch"
+    else
+        _hn=0
+        while [ "$_hn" -lt 10 ] && "$_hc" -t "$_ht" -D "$_hp" "$@" -j "$_hch" 2>/dev/null; do
+            _hn=$((_hn + 1))
+        done
+    fi
+}
+
+fw_hooks(){ # add|del
+    hook "$1" ipt  filter INPUT       I AWG_IN  -i "$IFACE"
+    hook "$1" ipt  filter FORWARD     I AWG_FWD
+    hook "$1" ipt  mangle PREROUTING  A AWG     -i br+
+    hook "$1" ipt  mangle FORWARD     A AWG_MSS
+    hook "$1" ipt  nat    POSTROUTING I AWG_NAT -o "$IFACE"
+    hook "$1" ipt  nat    PREROUTING  I AWG_DNS -i br+
+    [ "$1" = del ] || [ "$IPV6_ON" = 1 ] && hook "$1" ip6t filter FORWARD I AWG6 -i br+
+    return 0
+}
+
+FW_CHAINS="filter:AWG_IN filter:AWG_FWD mangle:AWG mangle:AWG_GEO mangle:AWG_MSS nat:AWG_NAT nat:AWG_DNS"
+
+# Remove rules left behind by <= 1.6.0 (rules were added straight to the
+# built-in chains, and ip rules by source address).
+fw_legacy_cleanup(){
+    _ri=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }')
+    _ln=$(ip -4 route show dev br0 2>/dev/null | awk '$1 ~ /\// { print $1; exit }')
+    {
+        echo "filter INPUT -i $IFACE -j ACCEPT"
+        echo "filter FORWARD -i $IFACE -j ACCEPT"
+        echo "filter FORWARD -o $IFACE -j ACCEPT"
+        echo "filter FORWARD -o $IFACE -p udp --dport 443 -j REJECT"
+        echo "filter FORWARD -i br0 -p tcp --dport 853 -j REJECT"
+        for _d in $DOH_IPS; do
+            echo "filter FORWARD -i br0 -d $_d -p tcp --dport 443 -j REJECT"
+            echo "filter FORWARD -i br0 -d $_d -p udp --dport 443 -j REJECT"
+        done
+        echo "mangle FORWARD -o $IFACE -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        echo "mangle FORWARD -i $IFACE -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        echo "mangle PREROUTING -j AWG"
+        echo "nat POSTROUTING -o $IFACE -j MASQUERADE"
+        [ -n "$_ln" ] && echo "nat POSTROUTING -s $_ln -o $IFACE -j MASQUERADE"
+        if [ -n "$_ri" ]; then
+            echo "nat PREROUTING -i br0 -p udp --dport 53 -j DNAT --to $_ri"
+            echo "nat PREROUTING -i br0 -p tcp --dport 53 -j DNAT --to $_ri"
+        fi
+    } | while read -r _t _rule; do
+        # shellcheck disable=SC2086
+        ipt -t "$_t" -D $_rule 2>/dev/null
+    done
+    ip6t -D FORWARD -i br0 -o "$IFACE" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
+    ip6t -D FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
+    _n=0; while [ "$_n" -lt 50 ] && ip rule del prio 97 lookup main 2>/dev/null; do _n=$((_n + 1)); done
+    _n=0; while [ "$_n" -lt 50 ] && ip rule del prio 99 lookup "$RT_TABLE" 2>/dev/null; do _n=$((_n + 1)); done
+    _n=0; while [ "$_n" -lt 10 ] && ip rule del fwmark "$MARK" 2>/dev/null; do _n=$((_n + 1)); done
+    rm -rf "$GEO_DIR/domains" "$AWG_DIR/clients.list" "$SYS_ROOT/tmp/.awg_lock" "$SYS_ROOT/tmp/.awg_geo_update_running"
+}
+
+fw_teardown(){
+    ipt_init
+    fw_hooks del
+    for _c in $FW_CHAINS; do
+        ipt -t "${_c%%:*}" -F "${_c#*:}" 2>/dev/null
+    done
+    for _c in $FW_CHAINS; do
+        ipt -t "${_c%%:*}" -X "${_c#*:}" 2>/dev/null
+    done
+    ip6t -F AWG6 2>/dev/null
+    ip6t -X AWG6 2>/dev/null
+    fw_legacy_cleanup
+    rules_del
+}
+
+rules_del(){
+    _n=0; while [ "$_n" -lt 10 ] && ip rule del fwmark "$MARK/$MARK_MASK" lookup "$RT_TABLE" 2>/dev/null; do _n=$((_n + 1)); done
+    _n=0; while [ "$_n" -lt 50 ] && ip rule del lookup "$RT_TABLE" 2>/dev/null; do _n=$((_n + 1)); done
+}
+
+rules_add(){
+    rules_del
+    ip rule add fwmark "$MARK/$MARK_MASK" lookup "$RT_TABLE" prio "$PRIO_MARK"
+    _a=$(iface_addr4)
+    [ -n "$_a" ] && ip rule add from "$_a" lookup "$RT_TABLE" prio "$PRIO_SRC"
+    return 0
+}
+
+# Subnets that must never be sent into the tunnel: everything directly
+# connected (LAN, guest networks, the WAN-side modem subnet).
+local_subnets(){
+    ip -4 route show table main scope link 2>/dev/null | awk -v ifc="$IFACE" '
+        $1 ~ /^[0-9.]+(\/[0-9]+)?$/ {
+            dev = ""; for (i = 2; i < NF; i++) if ($i == "dev") dev = $(i + 1)
+            net = ($1 ~ /\//) ? $1 : $1 "/32"
+            if (dev != ifc && !seen[net]++) print net
+        }'
+}
+
+endpoint_ip(){
+    "$AWG_BIN" show "$IFACE" endpoints 2>/dev/null | awk '{ print $2; exit }' | sed 's/:[0-9]*$//; s/^\[//; s/\]$//'
+}
+
+# Device rule list from the awg_clients setting: "ip,name,policy,mac;..."
+# Prints "policy match-kind match-value name" lines for valid entries,
+# direct ones first so an explicit Direct always wins.
+clients_rules(){
+    # The trailing echo matters: without a final newline `read` drops the
+    # last device.
+    { setting awg_clients; echo; } | tr ';' '\n' | while IFS=',' read -r _ip _name _pol _mac; do
+        _ip=$(printf '%s' "$_ip" | tr -d ' \r')
+        _pol=$(printf '%s' "$_pol" | tr -d ' \r')
+        _mac=$(printf '%s' "$_mac" | tr -d ' \r')
+        [ -n "$_ip$_mac" ] || continue
+        case "$_pol" in vpn_all|vpn_geo|direct) ;; *) _pol=vpn_all ;; esac
+        if [ -n "$_mac" ] && is_mac "$_mac"; then
+            echo "$_pol mac $_mac ${_name:-$_ip}"
+        elif is_cidr4 "$_ip"; then
+            echo "$_pol ip $_ip ${_name:-$_ip}"
+        else
+            log_msg "WARNING: device rule skipped, bad IP/MAC: ip='$_ip' mac='$_mac'"
+        fi
+    done | awk '$1 == "direct" { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }'
+}
+
+match_args(){ # match_args <kind> <value>
+    if [ "$1" = mac ]; then echo "-m mac --mac-source $2"; else echo "-s $2"; fi
+}
+
+# Build all chains from the current settings. Lock must be held.
+fw_apply(){
+    ipt_init
+    settings_load
+    IPV6_ON=0
+    _v6=$(nvram_get_safe ipv6_service)
+    [ -n "$_v6" ] && [ "$_v6" != disabled ] && [ "$IP6T" = 1 ] && IPV6_ON=1
+
+    _default=$(setting awg_default_policy)
+    case "$_default" in vpn_all|vpn_geo|direct) ;; *) _default=direct ;; esac
+    _rules=$(clients_rules)
+    _need_geo=0
+    { [ "$_default" = vpn_geo ] || printf '%s\n' "$_rules" | grep -q '^vpn_geo '; } && _need_geo=1
+
+    sets_ensure
+    GEO_CIDRS=0
+    [ "$SET_OK" = 1 ] || _need_geo=0
+    if [ "$_need_geo" = 1 ]; then
+        geo_set_rebuild
+    else
+        run_ipset flush "$SET_GEO" 2>/dev/null
+    fi
+
+    # Whenever anything is tunnelled, LAN DNS must go through dnsmasq (the
+    # geo ipsets are filled from its answers), and DoT / well-known DoH
+    # resolvers are refused so clients fall back to plain DNS.
+    _enforce_dns=0
+    { [ "$_default" != direct ] || printf '%s\n' "$_rules" | grep -q '^vpn_'; } && _enforce_dns=1
+
+    for _c in $FW_CHAINS; do chain_reset ipt "${_c%%:*}" "${_c#*:}"; done
+    _mark="-j MARK --set-xmark $MARK/$MARK_MASK"
+
+    # --- filter: nothing from the tunnel side may open connections to the
+    # router or into the LAN; replies are fine. QUIC is refused into the
+    # tunnel so browsers fall back to TCP (no PMTU blackhole for UDP/443).
+    # The DoT/DoH rejects must come before "-o awg0 -j ACCEPT".
+    ipt -A AWG_IN -m state --state RELATED,ESTABLISHED -j ACCEPT
+    ipt -A AWG_IN -j DROP
+    ipt -A AWG_FWD -o "$IFACE" -p udp --dport 443 -j REJECT
+    if [ "$_enforce_dns" = 1 ]; then
+        ipt -A AWG_FWD -i br+ -p tcp --dport 853 -j REJECT
+        for _d in $DOH_IPS; do
+            ipt -A AWG_FWD -i br+ -d "$_d" -p tcp --dport 443 -j REJECT
+            ipt -A AWG_FWD -i br+ -d "$_d" -p udp --dport 443 -j REJECT
+        done
+        ipt -t nat -A AWG_DNS -p udp --dport 53 -j REDIRECT --to-ports 53
+        ipt -t nat -A AWG_DNS -p tcp --dport 53 -j REDIRECT --to-ports 53
+    fi
+    ipt -A AWG_FWD -i "$IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    ipt -A AWG_FWD -i "$IFACE" -j DROP
+    ipt -A AWG_FWD -o "$IFACE" -j ACCEPT
+
+    # --- nat / mangle basics
+    ipt -t nat -A AWG_NAT -j MASQUERADE
+    ipt -t mangle -A AWG_MSS -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt -t mangle -A AWG_MSS -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+    # --- policy marks: exclusions first
+    ipt -t mangle -A AWG -m addrtype --dst-type LOCAL -j RETURN
+    for _n in $(local_subnets); do
+        ipt -t mangle -A AWG -d "$_n" -j RETURN
+    done
+    ipt -t mangle -A AWG -d 224.0.0.0/4 -j RETURN
+    ipt -t mangle -A AWG -p udp -m multiport --dports 67,68,123 -j RETURN
+    _ep=$(endpoint_ip)
+    is_ipv4 "$_ep" && ipt -t mangle -A AWG -d "$_ep" -j RETURN
+
+    if [ "$_need_geo" = 1 ]; then
+        # shellcheck disable=SC2086
+        ipt -t mangle -A AWG_GEO -m set --match-set "$SET_GEO" dst $_mark
+        # shellcheck disable=SC2086
+        ipt -t mangle -A AWG_GEO -m set --match-set "$SET_DNS" dst $_mark
+    fi
+
+    # Per-device rules. Every device ends in its own RETURN: MARK does not
+    # stop the chain, so without it a "VPN (geo)" device fell through to a
+    # "VPN (all)" default rule and got all of its traffic tunnelled.
+    _devs=0
+    _v6_rules=""
+    while read -r _pol _kind _val _name; do
+        [ -n "$_pol" ] || continue
+        _m=$(match_args "$_kind" "$_val")
+        case "$_pol" in
+            direct)
+                # shellcheck disable=SC2086
+                ipt -t mangle -A AWG $_m -j RETURN ;;
+            vpn_all)
+                # shellcheck disable=SC2086
+                ipt -t mangle -A AWG $_m $_mark
+                # shellcheck disable=SC2086
+                ipt -t mangle -A AWG $_m -j RETURN ;;
+            vpn_geo)
+                if [ "$_need_geo" = 1 ]; then
+                    # shellcheck disable=SC2086
+                    ipt -t mangle -A AWG $_m -j AWG_GEO
+                else
+                    log_msg "WARNING: geo routing unavailable, $_name goes direct"
+                fi
+                # shellcheck disable=SC2086
+                ipt -t mangle -A AWG $_m -j RETURN ;;
+        esac
+        [ "$_kind" = mac ] && _v6_rules="$_v6_rules$_pol $_val
+"
+        _devs=$((_devs + 1))
+        log_msg "Route: $_name -> $_pol"
+    done <<EOF
+$_rules
+EOF
+
+    case "$_default" in
+        vpn_all)
+            # shellcheck disable=SC2086
+            ipt -t mangle -A AWG $_mark ;;
+        vpn_geo)
+            [ "$_need_geo" = 1 ] && ipt -t mangle -A AWG -j AWG_GEO ;;
+    esac
+    log_msg "Default policy: $_default"
+
+    fw_apply_ipv6 "$_default" "$_v6_rules" "$_need_geo"
+    fw_hooks add
+    rules_add
+
+    dnsmasq_sync "$_need_geo"
+
+    cru d awg_geo_update 2>/dev/null
+    if [ "$(setting awg_geo_autoupdate)" = 1 ]; then
+        cru a awg_geo_update "0 4 * * * $SELF update_geo"
+    fi
+    printf 'GEO_CIDRS=%s\nDOMAINS=%s\nDEVICES=%s\n' "${GEO_CIDRS:-0}" "${DOMAIN_COUNT:-0}" "$_devs" > "$COUNTS_FILE"
+    log_msg "Firewall applied: $_devs device rules, ${GEO_CIDRS:-0} GeoIP ranges, ${DOMAIN_COUNT:-0} domains"
+    return 0
+}
+
+# IPv6 never goes into the tunnel (it is IPv4-only), so without this a
+# dual-stack client reaches tunnelled sites directly over IPv6. Refuse IPv6
+# forwarding where IPv4 would have used the tunnel; clients then fall back
+# to IPv4 (Happy Eyeballs) and take the VPN path. Device rules can only be
+# matched by MAC here (their IPv4 address means nothing to IPv6).
+fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo>
+    [ "$IPV6_ON" = 1 ] || return 0
+    chain_reset ip6t filter AWG6 || return 0
+    _rej="-j REJECT --reject-with icmp6-adm-prohibited"
+    ip6t -A AWG6 -o br+ -j RETURN
+    while read -r _pol _mac; do
+        [ -n "$_pol" ] || continue
+        case "$_pol" in
+            direct) ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
+            # shellcheck disable=SC2086
+            vpn_all) ip6t -A AWG6 -m mac --mac-source "$_mac" $_rej ;;
+            vpn_geo)
+                # shellcheck disable=SC2086
+                [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] &&
+                    ip6t -A AWG6 -m mac --mac-source "$_mac" -m set --match-set "$SET_DNS6" dst $_rej
+                ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
+        esac
+    done <<EOF
+$2
+EOF
+    case "$1" in
+        # shellcheck disable=SC2086
+        vpn_all) ip6t -A AWG6 $_rej ;;
+        vpn_geo)
+            # shellcheck disable=SC2086
+            [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] && ip6t -A AWG6 -m set --match-set "$SET_DNS6" dst $_rej ;;
+    esac
+    log_msg "IPv6 leak guard applied"
+}
+
+flush_conntrack(){
+    # Existing NAT bindings would keep already-open connections on the old
+    # path; dropping them makes clients reconnect through the new one.
+    command -v conntrack >/dev/null 2>&1 && conntrack -F >/dev/null 2>&1
+    return 0
+}
+
+rp_filter_set(){
+    # Replies come back on awg0 for addresses the main table routes via WAN:
+    # strict reverse-path filtering would drop them. The max of all/<iface>
+    # is used, so loosening "all" is enough.
+    _f="$SYS_ROOT/proc/sys/net/ipv4/conf/all/rp_filter"
+    [ -f "$_f" ] || return 0
+    [ -f "$RP_SAVE" ] || cat "$_f" > "$RP_SAVE" 2>/dev/null
+    echo 2 > "$_f" 2>/dev/null
+}
+
+rp_filter_restore(){
+    _f="$SYS_ROOT/proc/sys/net/ipv4/conf/all/rp_filter"
+    if [ -f "$RP_SAVE" ]; then
+        cat "$RP_SAVE" > "$_f" 2>/dev/null
+        rm -f "$RP_SAVE"
+    elif [ -f "$SYS_ROOT/tmp/.awg_rp_all" ]; then           # saved by <= 1.6.0
+        cat "$SYS_ROOT/tmp/.awg_rp_all" > "$_f" 2>/dev/null
+    fi
+    rm -f "$SYS_ROOT/tmp/.awg_rp_all" "$SYS_ROOT/tmp/.awg_rp_awg0" "$SYS_ROOT/tmp/.awg_rp_br0"
+}
+
+# =============================================================
+# Tunnel
+# =============================================================
+
+daemon_start(){
+    [ -x "$AWG_GO" ] || chmod 755 "$AWG_GO" 2>/dev/null
+    [ -x "$AWG_GO" ] || { log_msg "ERROR: $AWG_GO not found"; return 1; }
+    [ -x "$AWG_BIN" ] || { log_msg "ERROR: $AWG_BIN not found"; return 1; }
+
+    modprobe tun 2>/dev/null
+    [ -d "$SYS_ROOT/dev/net" ] || mkdir -p "$SYS_ROOT/dev/net"
+    [ -c "$SYS_ROOT/dev/net/tun" ] || mknod "$SYS_ROOT/dev/net/tun" c 10 200
+    chmod 600 "$SYS_ROOT/dev/net/tun" 2>/dev/null
+
+    # A loaded vanilla in-kernel "wireguard" module (stock WireGuard, no
+    # AmneziaWG obfuscation) can be picked up instead of userspace mode,
+    # silently dropping every Jc/S/H/I field. Keep it out of the way.
+    if lsmod 2>/dev/null | grep -q '^wireguard '; then
+        rmmod wireguard 2>/dev/null
+    fi
+    mkdir -p "$SYS_ROOT/etc/modprobe.d" 2>/dev/null &&
+        echo "blacklist wireguard" > "$SYS_ROOT/etc/modprobe.d/blacklist-wireguard.conf" 2>/dev/null
+
+    mkdir -p "$SYS_ROOT/var/run/amneziawg"
+    # Bound the Go heap: under sustained load amneziawg-go on 32-bit ARM
+    # dies with "fatal error: runtime: out of memory" (address space, not a
+    # kernel OOM). LOG_LEVEL=error keeps the daemon's stderr (where the Go
+    # runtime writes that fatal error) in $DAEMON_LOG instead of /dev/null.
+    _mem=$(awk '/^MemTotal:/{ print $2 }' "$SYS_ROOT/proc/meminfo" 2>/dev/null)
+    _lim=200
+    if [ -n "$_mem" ]; then
+        _lim=$((_mem * 2 / 5 / 1024))
+        [ "$_lim" -lt 64 ] && _lim=64
+    fi
+    [ -f "$DAEMON_LOG" ] && [ "$(wc -c < "$DAEMON_LOG")" -gt 65536 ] && tail -c 16384 "$DAEMON_LOG" > "$DAEMON_LOG.tmp" && mv -f "$DAEMON_LOG.tmp" "$DAEMON_LOG"
+    LOG_LEVEL=error GOMEMLIMIT="${_lim}MiB" GOGC=20 "$AWG_GO" "$IFACE" >> "$DAEMON_LOG" 2>&1 &
+    if ! wait_for 10 iface_exists; then
+        log_msg "ERROR: amneziawg-go did not create $IFACE: $(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+daemon_gone(){ ! pidof amneziawg-go >/dev/null 2>&1; }
+
+daemon_stop(){
+    ip link set "$IFACE" down 2>/dev/null
+    ip link del "$IFACE" 2>/dev/null
+    if pidof amneziawg-go >/dev/null 2>&1; then
+        killall amneziawg-go 2>/dev/null
+        wait_for 5 daemon_gone ||
+            killall -9 amneziawg-go 2>/dev/null
+    fi
+    rm -f "$SYS_ROOT/var/run/amneziawg/$IFACE.sock"
+}
+
+iface_configure(){
+    # A freshly re-created interface has rejected the very first setconf
+    # with "Protocol not supported" on a watchdog restart; one retry after
+    # a short pause has always been enough.
+    _try=0
+    while :; do
+        _try=$((_try + 1))
+        _err=$("$AWG_BIN" setconf "$IFACE" "$CONF" 2>&1) && break
+        if [ "$_try" -ge 2 ]; then
+            log_msg "ERROR: awg setconf failed: ${_err:-no output}"
+            return 1
+        fi
+        log_msg "WARNING: awg setconf failed (${_err:-no output}), retrying"
+        sleep 2
+    done
+    ADDRESS="" MTU=""
+    # shellcheck disable=SC1090
+    [ -f "$IFACE_ENV" ] && . "$IFACE_ENV"
+    for _a in $ADDRESS; do
+        ip addr add "$_a" dev "$IFACE" 2>/dev/null
+    done
+    [ -n "$ADDRESS" ] || log_msg "WARNING: no IPv4 tunnel address set"
+    ip link set "$IFACE" mtu "${MTU:-$MTU_DEFAULT}"
+    ip link set "$IFACE" up
+    ip route replace default dev "$IFACE" table "$RT_TABLE"
+}
+
+# tunnel_up <manual|auto>: lock must be held
+tunnel_up(){
+    if [ -f "$NO_AUTOSTART_FLAG" ] && [ "$1" = auto ]; then
+        log_msg "Start skipped: package update in progress"
+        return 0
+    fi
+    if iface_exists; then
+        log_msg "Already running"
+        return 0
+    fi
+    settings_reload
+    gen_config || return 1
+    if ! br0_has_ip; then
+        log_msg "Waiting for the LAN bridge (br0)..."
+        wait_for 30 br0_has_ip || { log_msg "ERROR: br0 has no IP address"; return 1; }
+    fi
+    daemon_start || { daemon_stop; return 1; }
+    iface_configure || { daemon_stop; return 1; }
+    rp_filter_set
+    fw_apply
+    flush_conntrack
+    touch "$WANTED_FLAG"
+    cru a awg_watchdog "*/5 * * * * $SELF watchdog"
+    log_msg "Tunnel started"
+    return 0
+}
+
+# tunnel_down: lock must be held. Leaves the "wanted" flag alone.
+tunnel_down(){
+    ipt_init
+    _had_dns=0
+    dnsmasq_include_has && _had_dns=1
+    fw_teardown
+    ip route flush table "$RT_TABLE" 2>/dev/null
+    rp_filter_restore
+    daemon_stop
+    sets_destroy
+    rm -f "$DNSMASQ_AWG_CONF" "$COUNTS_FILE"
+    dnsmasq_include_set 0
+    [ "$_had_dns" = 1 ] && service restart_dnsmasq >/dev/null 2>&1 &
+    flush_conntrack
+    log_msg "Tunnel stopped"
+}
+
+handshake_age(){
+    _ts=$("$AWG_BIN" show "$IFACE" latest-handshakes 2>/dev/null | awk '{ print $2; exit }')
+    [ -n "$_ts" ] && [ "$_ts" != 0 ] || return 1
+    echo $(($(date +%s) - _ts))
+}
+
+# An address inside AllowedIPs to ping through the tunnel: a ping outside
+# AllowedIPs never even triggers a handshake (wg drops it locally).
+probe_target(){
+    sed -n 's/^AllowedIPs = //p' "$CONF" 2>/dev/null | tr ',' '\n' | awk '
+        { gsub(/ /, "") }
+        $0 ~ /^0\.0\.0\.0\/0$|^0\.0\.0\.0\/1$|^128\.0\.0\.0\/1$/ { print "8.8.8.8"; exit }
+        $0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {
+            split($0, p, "/"); split(p[1], o, ".")
+            if (p[2] != "" && p[2] + 0 < 32 && o[4] + 0 < 255) o[4]++
+            print o[1] "." o[2] "." o[3] "." o[4]; exit
+        }'
+}
+
+# Alive = a handshake in the last 3 minutes. Pings only nudge a handshake
+# for idle tunnels: some servers filter ICMP, so a lost ping alone must
+# never count as a dead tunnel (older versions restarted on one lost ping).
+tunnel_alive(){
+    _age=$(handshake_age) && [ "$_age" -le 180 ] && return 0
+    _t=$(probe_target)
+    if [ -n "$_t" ]; then
+        ping -c 2 -W 3 -I "$IFACE" "$_t" >/dev/null 2>&1 && return 0
+    fi
+    sleep 3
+    _age=$(handshake_age) && [ "$_age" -le 30 ]
+}
+
+tunnel_verify(){ # tunnel_verify <seconds>
+    _end=$(($(date +%s) + $1))
+    while [ "$(date +%s)" -lt "$_end" ]; do
+        iface_exists || return 1
+        tunnel_alive && return 0
+        sleep 2
+    done
+    return 1
+}
+
+# =============================================================
+# Commands
+# =============================================================
+
+do_start(){ # do_start [manual|auto]
+    _mode=${1:-manual}
+    lock_acquire || { status_write; return 1; }
+    tunnel_up "$_mode"
+    _rc=$?
+    lock_release
+    status_write
+    [ "$_rc" -eq 0 ] && iface_exists || return "$_rc"
+
+    log_msg "Checking that the tunnel passes traffic..."
+    if tunnel_verify "$VERIFY_TIMEOUT"; then
+        log_msg "Tunnel verified: handshake with the server is fresh"
+    elif [ "$_mode" = manual ]; then
+        # Interactive start: roll back so a broken config cannot leave
+        # "VPN (all)" devices without internet.
+        log_msg "ERROR: no handshake with the server in $VERIFY_TIMEOUT s, stopping (check endpoint, keys and obfuscation values)"
+        do_stop
+        _rc=1
+    else
+        log_msg "WARNING: no handshake yet, the watchdog keeps retrying"
+    fi
+    geo_ensure_background
+    status_write
+    return "$_rc"
+}
+
+do_stop(){
+    lock_acquire || return 1
+    tunnel_down
+    rm -f "$WANTED_FLAG"
+    cru d awg_watchdog 2>/dev/null
+    cru d awg_geo_update 2>/dev/null
+    lock_release
+    status_write
+}
+
+do_restart(){ # do_restart [manual|auto]
+    lock_acquire || return 1
+    tunnel_down
+    lock_release
+    do_start "${1:-manual}"
+}
+
+# Download selected-but-missing geo lists in the background and re-apply.
+geo_ensure_background(){
+    iface_exists || return 0
+    _miss=0
+    for _s in $(selected_services awg_geoip_services); do [ -s "$(geoip_file "$_s")" ] || _miss=1; done
+    for _s in $(selected_services awg_geosite_services); do [ -s "$(geosite_file "$_s")" ] || _miss=1; done
+    [ "$_miss" = 1 ] || return 0
+    log_msg "Downloading missing geo lists in the background"
+    ( geo_update missing; reapply_if_running ) </dev/null >/dev/null 2>&1 &
+}
+
+reapply_if_running(){
+    lock_acquire || return 1
+    iface_exists && fw_apply
+    lock_release
+    status_write
+}
+
+# Called at boot by /opt/etc/init.d/S99amneziawg (Entware post-mount).
+do_boot(){
+    if [ "$(setting awg_autostart)" = 0 ]; then
+        log_msg "Autostart disabled"
+        status_write
+        return 0
+    fi
+    (
+        wait_for 120 has_default_route || log_msg "WARNING: no default route after 120 s, starting anyway"
+        do_start auto
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+do_watchdog(){
+    if [ ! -f "$WANTED_FLAG" ]; then
+        cru d awg_watchdog 2>/dev/null
+        return 0
+    fi
+    lock_busy && return 0
+    log_trim
+    _why=""
+    if ! iface_exists; then
+        _why="interface $IFACE missing"
+    elif ! pidof amneziawg-go >/dev/null 2>&1; then
+        _why="amneziawg-go is not running"
+    elif ! tunnel_alive; then
+        _why="no handshake with the server for over 3 minutes"
+    fi
+    [ -n "$_why" ] || return 0
+    log_msg "WATCHDOG: $_why, restarting"
+    _tail=$(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')
+    [ -n "$_tail" ] && log_msg "WATCHDOG: last daemon output: $_tail"
+    do_restart auto
+}
+
+# Save from the web UI. Restarts the tunnel when the WireGuard config,
+# address or MTU changed (older versions only rewrote the file and left the
+# running tunnel on the old keys); otherwise just re-applies routing.
+do_saveconf(){
+    # httpd writes custom_settings.txt in several passes; wait for the key
+    # we need, then one more tick against a half-written later key.
+    wait_for 5 sh -c "grep -q '^awg_privatekey ' '$SETTINGS'"
+    sleep 1
+    settings_reload
+    lock_acquire || return 1
+    gen_config
+    _rc=$?
+    _changed=$CONFIG_CHANGED
+    if [ "$_rc" -ne 0 ]; then
+        lock_release
+        return 1
+    fi
+    if iface_exists && [ "$_changed" = 1 ]; then
+        log_msg "Configuration changed, restarting the tunnel"
+        tunnel_down
+        lock_release
+        do_start manual
+        return $?
+    fi
+    iface_exists && fw_apply && flush_conntrack
+    lock_release
+    geo_ensure_background
+    return 0
+}
+
+do_update_geo(){
+    mkdir -p "$GEO_DIR"
+    geo_update all
+    _rc=$?
+    reapply_if_running
+    log_msg "Geo databases updated"
+    return "$_rc"
 }
 
 do_firewall_restart(){
-    if is_running; then
-        log_msg "Firewall restart detected, re-applying rules"
-        # Clean base rules first to prevent duplicates
-        iptables $IPT_W -D INPUT -i "$IFACE" -j ACCEPT 2>/dev/null
-        iptables $IPT_W -D FORWARD -i "$IFACE" -j ACCEPT 2>/dev/null
-        iptables $IPT_W -D FORWARD -o "$IFACE" -j ACCEPT 2>/dev/null
-        iptables $IPT_W -t mangle -D FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-        iptables $IPT_W -t mangle -D FORWARD -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-        local lan_net_old
-        lan_net_old=$(get_lan_net)
-        [ -n "$lan_net_old" ] && iptables $IPT_W -t nat -D POSTROUTING -s "$lan_net_old" -o "$IFACE" -j MASQUERADE 2>/dev/null
-        iptables $IPT_W -t nat -D POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null
-        cleanup_ipv6_block
-        cleanup_quic_block
-        iptables $IPT_W -I INPUT -i "$IFACE" -j ACCEPT
-        iptables $IPT_W -I FORWARD -i "$IFACE" -j ACCEPT
-        iptables $IPT_W -I FORWARD -o "$IFACE" -j ACCEPT
-        iptables $IPT_W -t mangle -A FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-        iptables $IPT_W -t mangle -A FORWARD -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-        local lan_net
-        lan_net=$(get_lan_net)
-        if [ -n "$lan_net" ]; then
-            iptables $IPT_W -t nat -I POSTROUTING -s "$lan_net" -o "$IFACE" -j MASQUERADE
-        else
-            iptables $IPT_W -t nat -I POSTROUTING -o "$IFACE" -j MASQUERADE
-        fi
-        # setup_firewall re-adds ipv6/QUIC blocks itself right after its own
-        # cleanup_firewall call -- don't also call setup_ipv6_block here,
-        # that would insert a duplicate rule every time firewall-start fires.
-        setup_firewall
-        local awg_addr
-        awg_addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}')
-        [ -n "$awg_addr" ] && ip rule add from "$awg_addr" lookup $RT_TABLE prio 100
+    iface_exists || return 0
+    log_msg "Firewall restarted by the firmware, re-applying rules"
+    reapply_if_running
+}
+
+do_wan_event(){ # do_wan_event <unit> <event>
+    [ "$2" = connected ] || return 0
+    [ -f "$WANTED_FLAG" ] || return 0
+    iface_exists && return 0
+    log_msg "WAN $1 connected, starting the tunnel"
+    do_start auto
+}
+
+latest_version(){
+    curl -fsL --connect-timeout 10 --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
+        sed -n 's/.*"tag_name"[ ]*:[ ]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1
+}
+
+check_update(){
+    _latest=$(latest_version)
+    if [ -z "$_latest" ]; then
+        printf '{"current":"%s","latest":"","update":false,"error":"Cannot reach GitHub"}\n' "$AWG_VERSION"
+        return 1
+    fi
+    _upd=false
+    [ "$_latest" != "$AWG_VERSION" ] && _upd=true
+    printf '{"current":"%s","latest":"%s","update":%s}\n' "$AWG_VERSION" "$_latest" "$_upd"
+}
+
+# Runs the curl installer (the one place that knows how to pick, verify
+# and install a release). Called from a /tmp copy of this script, because
+# opkg replaces this very file while it runs.
+do_update(){
+    log_msg "Updating AmneziaWG (current $AWG_VERSION)..."
+    if ! fetch "$INSTALLER_URL" "$RUN_DIR/install.sh"; then
+        log_msg "ERROR: cannot download the installer"
+        return 1
+    fi
+    sh "$RUN_DIR/install.sh" --upgrade > "$RUN_DIR/install.log" 2>&1
+    _rc=$?
+    while read -r _l; do log_msg "installer: $_l"; done <<EOF
+$(grep -v '^ *$' "$RUN_DIR/install.log" | tail -n 15)
+EOF
+    rm -f "$RUN_DIR/install.sh"
+    [ "$_rc" -eq 0 ] && log_msg "Update finished" || log_msg "ERROR: update failed (installer exit $_rc)"
+    return "$_rc"
+}
+
+# =============================================================
+# Status file for the web UI (/www/user/awg_status.htm, JSON)
+# =============================================================
+
+status_write(){
+    [ -d "$WWW_DIR" ] || mkdir -p "$WWW_DIR" 2>/dev/null || return 0
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
+    _running=false _dump="" _addr=""
+    if iface_exists; then
+        _running=true
+        _dump=$("$AWG_BIN" show "$IFACE" dump 2>/dev/null)
+        _addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{ print $2; exit }')
+    fi
+    GEO_CIDRS="" DOMAINS="" DEVICES=""
+    # shellcheck disable=SC1090
+    [ -f "$COUNTS_FILE" ] && . "$COUNTS_FILE"
+    _dns_n=0
+    [ "$_running" = true ] && _dns_n=$(set_count "$SET_DNS")
+    _rules=$(ip rule show 2>/dev/null | grep -c "lookup $RT_TABLE")
+    _geo_dl=false
+    geo_cached_any && _geo_dl=true
+    _now=$(date +%s)
+    {
+        printf 'r\trunning\t%s\n' "$_running"
+        printf 's\tversion\t%s\n' "$AWG_VERSION"
+        printf 's\tinterface_addr\t%s\n' "$_addr"
+        printf 's\tdefault_policy\t%s\n' "$(setting awg_default_policy)"
+        printf 's\tclients\t%s\n' "$(setting awg_clients)"
+        printf 'r\tactive_rules\t%s\n' "${_rules:-0}"
+        printf 'r\tipset_count\t%s\n' "$((${GEO_CIDRS:-0} + ${_dns_n:-0}))"
+        printf 'r\tgeo_cidrs\t%s\n' "${GEO_CIDRS:-0}"
+        printf 'r\tgeo_domains\t%s\n' "${DOMAINS:-0}"
+        printf 'r\tdevice_rules\t%s\n' "${DEVICES:-0}"
+        printf 'r\tgeo_downloaded\t%s\n' "$_geo_dl"
+        printf 'r\tautostart\t%s\n' "$([ "$(setting awg_autostart)" = 0 ] && echo false || echo true)"
+        printf 'r\twanted\t%s\n' "$([ -f "$WANTED_FLAG" ] && echo true || echo false)"
+        [ -f "$OP_FILE" ] && printf 'o\t%s\n' "$(cat "$OP_FILE")"
+        [ -n "$_dump" ] && printf '%s\n' "$_dump" | sed 's/^/d\t/'
+        [ -f "$LOG_FILE" ] && tail -n 30 "$LOG_FILE" | sed 's/^/l\t/'
+    } | awk -v now="$_now" '
+        function esc(s,   i, c, o) {
+            o = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") o = o "\\\\"
+                else if (c == "\"") o = o "\\\""
+                else if (c == "\t") o = o "\\t"
+                else if (c < " ") continue
+                else o = o c
+            }
+            return o
+        }
+        function hsize(b) {
+            if (b >= 1073741824) return sprintf("%.1f GiB", b / 1073741824)
+            if (b >= 1048576) return sprintf("%.1f MiB", b / 1048576)
+            if (b >= 1024) return sprintf("%.1f KiB", b / 1024)
+            return (b + 0) " B"
+        }
+        function ago(t,   d) {
+            if (t == "" || t == 0) return "never"
+            d = now - t
+            if (d < 60) return d "s ago"
+            if (d < 3600) return int(d / 60) "m ago"
+            return int(d / 3600) "h ago"
+        }
+        {
+            tab = index($0, "\t"); kind = substr($0, 1, tab - 1); rest = substr($0, tab + 1)
+            if (kind == "s" || kind == "r") {
+                tab = index(rest, "\t"); k = substr(rest, 1, tab - 1); v = substr(rest, tab + 1)
+                out = out (out == "" ? "" : ",") "\"" k "\":" (kind == "s" ? "\"" esc(v) "\"" : (v == "" ? "0" : v))
+            } else if (kind == "o") {
+                n = split(rest, f, "|")
+                op = "{\"id\":\"" esc(f[1]) "\",\"name\":\"" esc(f[2]) "\",\"state\":\"" esc(f[3]) "\",\"msg\":\"" esc(f[4]) "\"}"
+            } else if (kind == "d") {
+                n = split(rest, f, "\t")
+                if (!dumped) { dumped = 1; pub = f[2]; port = f[3]; next }
+                p = "{\"endpoint\":\"" esc(f[3]) "\",\"allowed_ips\":\"" esc(f[4]) "\"," \
+                    "\"transfer_rx\":\"" hsize(f[6]) "\",\"transfer_tx\":\"" hsize(f[7]) "\"," \
+                    "\"latest_handshake\":\"" ago(f[5]) "\",\"handshake_ts\":" (f[5] + 0) "}"
+                peers = peers (peers == "" ? "" : ",") p
+            } else if (kind == "l") {
+                logtxt = logtxt (logtxt == "" ? "" : "\\n") esc(rest)
+            }
+        }
+        END {
+            printf "{%s,\"public_key\":\"%s\",\"listen_port\":\"%s\",\"peers\":[%s],\"op\":%s,\"log\":\"%s\"}\n",
+                out, esc(pub), esc(port), peers, (op == "" ? "null" : op), logtxt
+        }' > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"
+}
+
+# =============================================================
+# Web UI page, hooks, install/uninstall
+# =============================================================
+
+helper_load(){
+    [ -f "$HELPER_SH" ] || { log_msg "ERROR: $HELPER_SH not found (Asuswrt-Merlin only)"; return 1; }
+    # shellcheck disable=SC1090
+    . "$HELPER_SH"
+}
+
+# Insert our tab into the shared /tmp/menuTree.js. Merlin's addon API has
+# every addon sed-patch the same bind-mounted copy; unmounting it (as older
+# versions did) dropped the tabs of every other installed addon.
+menu_tree_patch(){ # menu_tree_patch <userN.asp>|""
+    if [ ! -f "$MENU_TREE_TMP" ] || ! grep -q " $MENU_TREE " "$SYS_ROOT/proc/mounts" 2>/dev/null; then
+        [ -f "$MENU_TREE_TMP" ] || cp "$MENU_TREE" "$MENU_TREE_TMP" || return 1
+        mount -o bind "$MENU_TREE_TMP" "$MENU_TREE"
+    fi
+    sed -i '/tabName: "AmneziaWG"/d' "$MENU_TREE_TMP"
+    [ -n "$1" ] || return 0
+    if grep -q 'url: "Advanced_VPN_OpenVPN.asp"' "$MENU_TREE_TMP"; then
+        sed -i "/url: \"Advanced_VPN_OpenVPN.asp\"/a {url: \"$1\", tabName: \"AmneziaWG\"}," "$MENU_TREE_TMP"
+    else
+        log_msg "WARNING: menuTree.js anchor not found, the AmneziaWG tab may not appear"
     fi
 }
 
-# --- Service event dispatcher ---
+page_slots_remove(){
+    for _f in "$WWW_DIR"/user*.asp; do
+        [ -f "$_f" ] && grep -q "AmneziaWG" "$_f" 2>/dev/null && rm -f "$_f"
+    done
+}
 
-do_service_event(){
-    local event="$2"
-    case "$event" in
-        awgstart)       do_start ;;
-        awgstop)        do_stop ;;
-        awgrestart)     do_stop; wait_for_pid_exit amneziawg-go 10; do_start ;;
-        awgsaveconf)
-            local _wt=0; while [ $_wt -lt 5 ] && [ -z "$(get_setting awg_privatekey)" ]; do sleep 1; _wt=$((_wt+1)); done
-            # Merlin's own custom_settings.txt commit isn't a single atomic
-            # write -- it can still be flushing other keys (e.g.
-            # awg_geosite_services) after awg_privatekey is already readable,
-            # and a read mid-write can see a torn/corrupted value (observed:
-            # "russia" read back as "rlssia"). One extra settle tick covers it.
-            sleep 1
-            generate_config
-            # Geo settings are intentionally never auto-cleared here: an update
-            # wipes /opt/amneziawg (including the downloaded geo cache) via
-            # prerm, so geo_available() is briefly false on every single
-            # update even though the user's GeoIP/GeoSite selection is still
-            # valid. setup_firewall already warns per-list and skips whatever
-            # isn't cached without breaking anything else.
-            update_geo_if_needed
-            is_running && setup_firewall
-            update_status
-            ;;
-        awgupdategeo)
-            update_geo_lists
-            is_running && setup_firewall
-            update_status
-            ;;
-        awgcheckupdate)
-            check_update > /www/user/awg_update.htm
-            ;;
-        awgdoupdate)
-            do_update
-            update_status
-            ;;
+# am_webui_page is set by am_get_webui_page from helper.sh
+# shellcheck disable=SC2154
+page_mount(){
+    helper_load || return 1
+    [ -f "$PAGE" ] || { log_msg "ERROR: $PAGE not found"; return 1; }
+    page_slots_remove
+    am_get_webui_page "$PAGE"
+    if [ "$am_webui_page" = none ] || [ -z "$am_webui_page" ]; then
+        log_msg "ERROR: no free web UI page slot (Merlin allows 20 addon pages)"
+        return 1
+    fi
+    cp "$PAGE" "$WWW_DIR/$am_webui_page"
+    menu_tree_patch "$am_webui_page"
+    log_msg "Web UI mounted as $am_webui_page"
+}
+
+hook_set(){ # hook_set <script> <line|"">
+    _hf="$JFFS_SCRIPTS/$1"
+    mkdir -p "$JFFS_SCRIPTS"
+    [ -f "$_hf" ] || printf '#!/bin/sh\n' > "$_hf"
+    sed -i '\#/jffs/addons/amneziawg/amneziawg.sh#d' "$_hf"
+    [ -n "$2" ] && printf '%s\n' "$2" >> "$_hf"
+    chmod 755 "$_hf"
+}
+
+hooks_install(){
+    _s=/jffs/addons/amneziawg/amneziawg.sh
+    # Backgrounded: Merlin's rc waits for these scripts; a 60 s tunnel
+    # check must not hold up its event queue.
+    hook_set service-event "case \"\$2\" in awg*) $_s service_event \"\$1\" \"\$2\" & ;; esac # AmneziaWG"
+    hook_set wan-event "$_s wan_event \"\$1\" \"\$2\" & # AmneziaWG"
+    hook_set firewall-start "$_s firewall_restart & # AmneziaWG"
+    hook_set services-start "$_s mount_ui & # AmneziaWG"
+}
+
+hooks_remove(){
+    for _h in service-event wan-event firewall-start services-start; do
+        [ -f "$JFFS_SCRIPTS/$_h" ] && hook_set "$_h" ""
+    done
+}
+
+do_install_page(){
+    nvram_get_safe rc_support | grep -q am_addons || { log_msg "ERROR: this firmware has no addon support"; return 1; }
+    mkdir -p "$ADDON_DIR"
+    if [ "$(readlink -f "$0")" != "$(readlink -f "$SELF")" ]; then
+        cp "$0" "$SELF" && chmod 755 "$SELF"
+    fi
+    page_mount || return 1
+    hooks_install
+    [ "$(nvram_get_safe jffs2_scripts)" = 1 ] ||
+        log_msg "WARNING: enable Administration > System > 'Enable JFFS custom scripts and configs', otherwise the web UI buttons do nothing"
+    fw_legacy_cleanup_files
+    status_write
+    echo "Installed. Web UI: VPN > AmneziaWG"
+}
+
+fw_legacy_cleanup_files(){
+    rm -rf "$GEO_DIR/domains" "$AWG_DIR/clients.list" "$AWG_DIR/awg0.addr" "$AWG_DIR/awg0.dns" \
+        "$SYS_ROOT/tmp/.awg_lock" "$SYS_ROOT/tmp/.awg_geo_update_running" "$SYS_ROOT/tmp/awg_daemon.log"
+}
+
+do_mount_ui(){
+    page_mount
+    status_write
+}
+
+do_uninstall(){ # do_uninstall [purge]
+    do_stop
+    hooks_remove
+    page_slots_remove
+    menu_tree_patch ""
+    rm -f "$STATUS_FILE" "$WWW_DIR/awg_update.htm" "$WWW_DIR/domain_categories.htm"
+    if [ "$1" = purge ]; then
+        [ -f "$SETTINGS" ] && sed -i '/^awg_/d' "$SETTINGS"
+        rm -rf "$GEO_DIR" "$CONF" "$IFACE_ENV"
+        log_msg "Settings and geo cache removed"
+    fi
+    rm -rf "$ADDON_DIR"
+    log_msg "Uninstalled"
+    rm -rf "$RUN_DIR"
+}
+
+# =============================================================
+# Web UI service events: "awg<action>[_<token>]"
+# =============================================================
+
+do_service_event(){ # do_service_event <start|stop|restart> <awgxxx_token>
+    _ev=${2%%_*}
+    _tok=""
+    case "$2" in *_*) _tok=${2#*_} ;; esac
+    case "$_ev" in
+        awgstart)     op_begin "$_tok" start;    do_start manual; op_end $? ;;
+        awgstop)      op_begin "$_tok" stop;     do_stop;         op_end $? ;;
+        awgrestart)   op_begin "$_tok" restart;  do_restart manual; op_end $? ;;
+        awgsaveconf)  op_begin "$_tok" save;     do_saveconf;     op_end $? "$(tail -n 1 "$LOG_FILE" 2>/dev/null | cut -d' ' -f4-)" ;;
+        awgupdategeo) op_begin "$_tok" geo;      do_update_geo;   op_end $? ;;
+        awgdoupdate)  op_begin "$_tok" update;   do_update;       op_end $? ;;
+        awgcheckupdate) check_update > "$WWW_DIR/awg_update.htm" ;;
+        *) return 0 ;;
+    esac
+    status_write
+}
+
+usage(){
+    cat <<EOF
+AmneziaWG for Asuswrt-Merlin $AWG_VERSION
+Usage: $0 <command>
+  start | stop | restart    control the tunnel
+  status                    refresh the web UI status file and print it
+  update_geo                re-download the selected GeoIP/GeoSite lists
+  check_update | update     check for / install the latest release
+  install_page | mount_ui   (re)install the web UI page and hooks
+  uninstall [purge]         remove the addon (purge: also its settings)
+EOF
+}
+
+# Re-run from a /tmp copy for commands that replace this file (update).
+reexec_from_tmp(){
+    _copy="$RUN_DIR/amneziawg-self.sh"
+    [ "$0" = "$_copy" ] && return 0
+    mkdir -p "$RUN_DIR"
+    cp "$0" "$_copy" && chmod 755 "$_copy" && exec sh "$_copy" "$@"
+}
+
+main(){
+    [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
+    log_trim
+    trap on_exit EXIT
+    trap 'exit 1' INT TERM
+    case "$1:$3" in
+        update:*|service_event:awgdoupdate*) reexec_from_tmp "$@" ;;
+    esac
+    case "$1" in
+        start)            do_start manual ;;
+        boot)             do_boot ;;
+        stop)             do_stop ;;
+        restart)          do_restart manual ;;
+        status)           status_write; cat "$STATUS_FILE" 2>/dev/null ;;
+        update_geo|download_geo) do_update_geo ;;
+        check_update)     check_update ;;
+        update)           do_update ;;
+        watchdog)         do_watchdog ;;
+        install_page)     do_install_page ;;
+        mount_ui)         do_mount_ui ;;
+        uninstall)        do_uninstall "$2" ;;
+        service_event)    do_service_event "$2" "$3" ;;
+        wan_event)        do_wan_event "$2" "$3" ;;
+        firewall_restart) do_firewall_restart ;;
+        version)          echo "$AWG_VERSION" ;;
+        *)                usage; return 1 ;;
     esac
 }
 
-# --- Main ---
-
-case "$1" in
-    start)          do_start ;;
-    stop)           do_stop ;;
-    restart)        do_stop; wait_for_pid_exit amneziawg-go 10; do_start ;;
-    status)         update_status ;;
-    update_geo)     update_geo_lists; is_running && setup_firewall; update_status ;;
-    check_update)   check_update ;;
-    update)         do_update ;;
-    watchdog)       do_watchdog ;;
-    install_page)   do_install_page ;;
-    mount_ui)       do_mount_ui ;;
-    uninstall)      do_uninstall ;;
-    service_event)  do_service_event "$2" "$3" ;;
-    wan_event)      do_wan_event "$2" "$3" ;;
-    firewall_restart) do_firewall_restart ;;
-    download_geo)   download_all_geo ;;
-    *)              echo "Usage: $0 {start|stop|restart|status|update_geo|download_geo|install_page|uninstall}" ;;
-esac
+[ "${AWG_SOURCE_ONLY:-0}" = 1 ] || main "$@"

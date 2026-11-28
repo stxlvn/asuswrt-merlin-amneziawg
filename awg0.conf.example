@@ -1,44 +1,42 @@
 # =============================================================
-# AmneziaWG client config for Asuswrt-Merlin (aarch64)
-# =============================================================
-# This file is used by: awg setconf awg0 /opt/amneziawg/awg0.conf
+# AmneziaWG client config: the format "Import config" in the web UI reads
+# (the same .conf the Amnezia VPN client exports).
 #
-# NOTE: Address and DNS are NOT handled by awg tool.
-#       Set address separately:
-#         echo "10.7.0.2/24" > /opt/amneziawg/awg0.addr
-#       Set DNS on router via nvram or /etc/resolv.conf
+# The router does not use this file directly: the web UI stores the values
+# in Merlin's custom settings and amneziawg.sh generates
+# /opt/amneziawg/awg0.conf (awg setconf format) and awg0.env from them.
 #
-# Obfuscation parameters MUST match the server config exactly.
-# Generate them on the server with Amnezia VPN client or manually.
+# Obfuscation parameters MUST match the server exactly.
 # =============================================================
 
 [Interface]
 PrivateKey = <YOUR_PRIVATE_KEY>
-ListenPort = 51820
+Address = 10.8.1.2/32
+# DNS is informational: LAN devices use the router's dnsmasq
+DNS = 1.1.1.1
+# Optional, 1280 by default
+MTU = 1280
 
-# --- AmneziaWG 2.0 obfuscation parameters ---
-# Junk packets before handshake (0-10)
+# --- AmneziaWG 2.0 obfuscation ---
+# Junk packets before each handshake, and their size range (bytes)
 Jc = 4
-# Junk packet size range (bytes)
 Jmin = 40
 Jmax = 70
-
-# Handshake padding (bytes, 0-64)
+# Padding of init / response / cookie / transport messages (bytes, 0-65535)
 S1 = 20
 S2 = 30
-
-# Magic headers (must NOT overlap, 0-4294967295). A single value or a
-# "min-max" range is accepted (ranges are common in configs exported by
-# newer Amnezia clients).
+S3 = 0
+S4 = 0
+# Message headers: a value or a "min-max" range (0-4294967295), must not overlap
 H1 = 1234567891
 H2 = 1987654321
 H3 = 1112223334
 H4 = 4445556667
+# Optional special junk packets sent before the handshake
+# I1 = <b 0x...><r 16>
 
-# --- AmneziaWG 3.0 header protection (optional) ---
-# Only present if the server was set up with protocol 3.0. Leave all of
-# these out entirely for a 2.0-only server -- do not mix a v2 server with
-# v3 client fields, the handshake will simply fail.
+# --- AmneziaWG 3.0 (optional: only if the server uses protocol 3.0) ---
+# HeaderProtectionKey needs S1-S4 >= 12.
 # HeaderProtectionKey = <BASE64_KEY_FROM_SERVER>
 # ContentPaddingAddition = 44-61
 # RekeyAfterTime = 104-121
@@ -47,9 +45,14 @@ H4 = 4445556667
 # KeepaliveTimeout = 9-16
 # MaxHandshakeAttempts = 16-21
 
+# --- AmneziaWG 3.1 (optional) ---
+# RandomTrailers must be set on both sides.
+# RandomTrailers = on
+# DisableCookies = on
+
 [Peer]
 PublicKey = <SERVER_PUBLIC_KEY>
 PresharedKey = <OPTIONAL_PRESHARED_KEY>
-Endpoint = <SERVER_IP>:51820
+Endpoint = <SERVER_IP_OR_HOST>:51820
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25

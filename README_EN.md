@@ -9,7 +9,7 @@ Fully userspace implementation -- no kernel module required, works on any kernel
 <details>
     <summary>Supported devices</summary>
 
-All aarch64 (ARM64) routers running Asuswrt-Merlin (`384.15` or later, `3006.x`) with Entware installed:
+ARM64 and ARM32 routers running Asuswrt-Merlin (`384.15` or later, `3006.x`) with Entware installed, for example:
 
 - GT-AX11000
 - GT-AXE11000
@@ -22,7 +22,9 @@ All aarch64 (ARM64) routers running Asuswrt-Merlin (`384.15` or later, `3006.x`)
 - RT-AX56U
 - TUF-AX5400
 
-Other aarch64 Merlin routers should also work.
+- RT-AC68U, RT-AC66U (ARM32)
+
+Other ARM Merlin routers should also work.
 
 </details>
 
@@ -30,9 +32,10 @@ Other aarch64 Merlin routers should also work.
 
 - **AmneziaWG 2.0 protocol** -- WireGuard with DPI obfuscation (Jc, Jmin, Jmax, S1-S4, H1-H4, I1-I5)
 - **AmneziaWG 3.0 protocol** -- header protection, content padding, randomized handshake timings (HeaderProtectionKey, ContentPaddingAddition, RekeyAfterTime, etc.), optional -- only set if your server supports it
+- **AmneziaWG 3.1 protocol** -- RandomTrailers and DisableCookies, also optional
 - **Userspace daemon** -- based on [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go), no kernel module needed
 - **Web UI** -- ROG-styled addon page integrated into router admin panel (VPN > AmneziaWG)
-- **Config import** -- upload `.conf` file exported from Amnezia VPN client (2.0 and 3.0)
+- **Config import** -- upload a `.conf` file exported from the Amnezia VPN client (2.0, 3.0 and 3.1, MTU included)
 - **Per-device routing** -- assign VPN policy per device: `VPN All`, `VPN Geo`, `Direct`
 - **GeoIP service routing** -- IP ranges for Telegram, Discord, Meta, Cloudflare, etc. via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains)
 - **GeoSite domain routing** -- domain lists via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) + dnsmasq ipset
@@ -40,6 +43,9 @@ Other aarch64 Merlin routers should also work.
 - **DNS interception** -- forces DNS through dnsmasq, blocks DoH/DoT for reliable geo routing
 - **MSS clamping** -- automatic TCP MSS fix for tunnel traffic
 - **Auto-update** -- daily cron for geo list refresh
+- **IPv6 leak guard** -- IPv6 does not bypass the tunnel for VPN-policy devices
+- **Watchdog** -- restarts on a missing handshake, not on a single lost ping
+- **Verified install** -- one `curl | sh` command, package SHA-256 checked
 
 ## Requirements
 
@@ -52,72 +58,97 @@ Other aarch64 Merlin routers should also work.
 
 ### Quick install (one command)
 
+SSH into the router and run:
+
 ```shell
-curl -sfL https://raw.githubusercontent.com/stxlvn/asuswrt-merlin-amneziawg/main/install-online.sh | sh
+curl -fsSL https://raw.githubusercontent.com/stxlvn/asuswrt-merlin-amneziawg/main/install.sh | sh
 ```
 
-The script auto-detects router architecture, downloads the latest package from GitHub releases and installs it.
+The installer:
+- checks for Asuswrt-Merlin with addon support and Entware;
+- turns on "JFFS custom scripts and configs" if it is off (the web UI buttons need it);
+- detects the router architecture and downloads the package from the latest release;
+- **checks the package's SHA-256** against the one published with the release before `opkg` sees it;
+- on an update, stops the tunnel and starts it again afterwards.
 
-### From .ipk package
-
-Copy the package to the router and install:
+Options (after `sh -s --`):
 
 ```shell
-scp amneziawg_1.0.0-1_aarch64-3.10.ipk admin@<router-ip>:/tmp/
+# a specific version
+curl -fsSL https://raw.githubusercontent.com/stxlvn/asuswrt-merlin-amneziawg/main/install.sh | sh -s -- --version 2.0.0
+# reinstall the same version
+curl -fsSL https://raw.githubusercontent.com/stxlvn/asuswrt-merlin-amneziawg/main/install.sh | sh -s -- --force
+# install a package you downloaded yourself
+sh install.sh --ipk /tmp/amneziawg_2.0.0-1_aarch64-3.10.ipk
 ```
 
+The old `install-online.sh` link keeps working and runs `install.sh`.
+
+### Updating
+
+The **"Update to vX.Y.Z"** button in the web UI (shown when a new release is out), or the same install command.
+Settings, downloaded geo lists and the tunnel state are kept.
+
+### From an .ipk by hand
+
 ```shell
+scp amneziawg_2.0.0-1_aarch64-3.10.ipk admin@<router-ip>:/tmp/
 ssh admin@<router-ip>
-opkg install /tmp/amneziawg_1.0.0-1_aarch64-3.10.ipk
+opkg install /tmp/amneziawg_2.0.0-1_aarch64-3.10.ipk
 ```
 
-### Manual installation
-
-```shell
-scp output/amneziawg-go output/awg admin@<router-ip>:/tmp/
-scp addon/amneziawg.sh addon/amneziawg_page.asp admin@<router-ip>:/tmp/
-scp install.sh admin@<router-ip>:/tmp/
-ssh admin@<router-ip>
-sh /tmp/install.sh
-```
+| Package | Routers |
+|---------|---------|
+| `aarch64-3.10` | GT-AX11000, GT-AX6000, RT-AX86U, RT-AX88U and other ARM64 |
+| `armv7-3.2` | RT-AX56U, RT-AX58U and other ARM32 HND |
+| `armv7-2.6` | RT-AC68U, RT-AC66U and other older ARM32 |
 
 ### Post-installation
 
 1. Log out and log back in to the router web UI
 2. Navigate to **VPN > AmneziaWG**
-3. Click **Import Config** and upload your `.conf` file from Amnezia VPN client
-4. Click **Apply**
+3. Click **Import Config** and upload your `.conf` file from the Amnezia VPN client
+4. Click **Apply**, then **Start**
 
 ## Usage
 
 ### Quick start
 
-1. Export config from Amnezia VPN client (`.conf` file)
-2. In router UI: **VPN > AmneziaWG > Import Config** -- upload the file
-3. Click **Apply** -- tunnel starts automatically
-4. Add devices in **Device Rules** section with desired policy
+1. Export a config from the Amnezia VPN client (`.conf` file)
+2. In the router UI: **VPN > AmneziaWG > Import Config** -- upload the file
+3. Click **Apply**, then **Start**. If the tunnel is running and the keys, address or obfuscation values changed, Apply restarts it
+4. Add devices under **Device Rules** with the policy you want
+
+The tunnel counts as working when there is a fresh handshake with the server. If a start from the UI/CLI gets none
+within 60 seconds, the tunnel is stopped again so "VPN (all)" devices are not left without internet.
+At boot the tunnel comes up in the background once the WAN is up (untick "Autostart" to disable).
+The watchdog (every 5 minutes) restarts the tunnel only when there has been no handshake for 3 minutes or the daemon died.
 
 ### Routing policies
 
 | Policy | Description |
 |--------|-------------|
-| **VPN All** | All device traffic goes through VPN |
-| **VPN Geo** | Only traffic to GeoIP/GeoSite destinations goes through VPN |
+| **VPN (all)** | All device traffic goes through VPN |
+| **VPN (geo)** | Only traffic to the selected GeoIP/GeoSite destinations goes through VPN |
 | **Direct** | Device bypasses VPN entirely |
 
-### GeoIP Service Lists
+A device rule always wins over the default policy. Devices added from the DHCP list are matched by MAC,
+so the rule survives a new IP lease; MAC rules also cover IPv6 (see below).
 
-Add service names (comma-separated) to route their IP ranges through VPN (list: [itdoginfo/allow-domains/Subnets/IPv4](https://github.com/itdoginfo/allow-domains/tree/main/Subnets/IPv4)):
+### GeoIP service lists
+
+Services whose IP ranges go through VPN (list: [itdoginfo/allow-domains/Subnets/IPv4](https://github.com/itdoginfo/allow-domains/tree/main/Subnets/IPv4)):
 
 ```
 cloudflare,cloudfront,digitalocean,discord,google_meet,hetzner,meta,ovh,roblox,telegram,twitter
 ```
 
-These are IP-based -- work without DNS, ideal for Telegram and other apps that connect by IP directly.
+IP-based: no DNS needed, ideal for Telegram and other apps that connect by IP.
+Only the **selected** services are used (before 2.0.0 every downloaded list was applied whatever was selected).
 
-### GeoSite Service Lists
+### GeoSite service lists
 
-Add names for domain-based routing via dnsmasq. Besides per-service lists ([itdoginfo/allow-domains/Services](https://github.com/itdoginfo/allow-domains/tree/main/Services)), domain categories ([Categories](https://github.com/itdoginfo/allow-domains/tree/main/Categories)) and pre-built country bundles (Russia/Ukraine) are also available:
+Names for domain-based routing via dnsmasq. Besides per-service lists ([Services](https://github.com/itdoginfo/allow-domains/tree/main/Services)), domain categories ([Categories](https://github.com/itdoginfo/allow-domains/tree/main/Categories)) and country bundles are available:
 
 ```
 cloudflare,cloudfront,digitalocean,discord,google_ai,google_meet,google_play,hdrezka,hetzner,meta,ovh,roblox,telegram,tiktok,twitter,youtube
@@ -137,111 +168,108 @@ Countries (curated lists from itdoginfo — [Russia](https://github.com/itdoginf
 | `ru_outside` | Russian resources unavailable abroad (for users outside Russia) |
 | `ua_inside` | Resources blocked in Ukraine |
 
-Requires devices to use the router as DNS server. For iPhones: **Settings > Wi-Fi > (i) > DNS > Manual > router IP only**.
+Only selected lists are downloaded; missing ones are fetched automatically after Apply.
+Devices must use the router as their DNS server. For iPhones: **Settings > Wi-Fi > (i) > DNS > Manual > router IP only**.
 
 ### Custom entries
 
-- **Custom Domains** -- comma-separated domains (e.g. `example.com,service.org`)
-- **Custom IPs** -- comma-separated IPs/CIDRs (e.g. `8.8.8.8,1.1.1.0/24`)
+- **Custom domains** -- e.g. `example.com` (subdomains included)
+- **Custom IPs** -- e.g. `8.8.8.8` or `1.1.1.0/24`
+
+### IPv6
+
+The tunnel is IPv4-only. So that IPv6 does not bypass it, when IPv6 is enabled on the router the router refuses IPv6
+connections wherever IPv4 would have gone into the tunnel ("VPN (all)" by default or by MAC, and addresses of GeoSite
+domains for "VPN (geo)"). Clients fall back to IPv4 and go through the VPN.
 
 ## Building from source
 
-### Prerequisites
-
-- Docker Desktop
-- Go 1.25+ (for amneziawg-go)
-- GNU tar (`brew install gnu-tar` on macOS)
-
-### Build amneziawg-go (userspace daemon)
+Only Docker (with BuildKit) and GNU tar (`brew install gnu-tar` on macOS) are needed:
 
 ```shell
-git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-go.git
-cd amneziawg-go
-
-# ARM64 (aarch64-3.10) — GT-AX11000, RT-AX86U, RT-AX88U
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../output/amneziawg-go
-
-# ARM32 (armv7-2.6) — RT-AC68U, RT-AC66U, older ARM routers
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -ldflags="-s -w" -o ../output/amneziawg-go-arm5
-
-# ARM32 (armv7-3.2) — RT-AX56U, RT-AX58U, newer HND routers
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o ../output/amneziawg-go-arm
-```
-
-### Build awg CLI tool (via Docker)
-
-```shell
-# ARM64 (aarch64) — main Dockerfile
 ./build.sh
-
-# ARM32 (static musl, works on both armv7-2.6 and armv7-3.2)
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.arm32 --output=output .
 ```
 
-### Build .ipk package
+Builds `amneziawg-go` (aarch64, armv7, armv5) and a static `awg` (aarch64, arm, musl) in Docker, then packages
+`output/amneziawg_<version>-1_<arch>.ipk` and `output/SHA256SUMS`. AmneziaWG versions are pinned in the `Dockerfile`
+(tag + commit hash), the musl.cc toolchains are checked by SHA-512. No kernel or firmware sources are needed.
+
+The package version is `AWG_VERSION` in `addon/amneziawg.sh`. Release: push tag `vX.Y.Z`; GitHub Actions builds the
+packages and creates a draft release with `SHA256SUMS`.
+
+### Tests
 
 ```shell
-./build-ipk.sh
+python3 tests/test_backend.py     # backend against a simulated iptables/ipset/ip/awg
+python3 tests/test_installer.py   # installer against stubbed opkg/curl/nvram
+python3 tests/check_page.py       # web page JavaScript syntax
+node tests/page_logic.js          # page config import, save and settings migration
 ```
 
-Output: `output/amneziawg_1.0.0-1_aarch64-3.10.ipk`
+CI runs them under `dash` and under `busybox sh` with busybox applets (as on the router), plus `shellcheck`.
 
 ## CLI usage
 
 ```shell
-# Start/stop/restart
-/opt/etc/init.d/S99amneziawg start
-/opt/etc/init.d/S99amneziawg stop
-/opt/etc/init.d/S99amneziawg restart
-
-# Show tunnel status
-awg show
-
-# Update geo lists
-/jffs/addons/amneziawg/amneziawg.sh update_geo
+/jffs/addons/amneziawg/amneziawg.sh start      # start
+/jffs/addons/amneziawg/amneziawg.sh stop       # stop
+/jffs/addons/amneziawg/amneziawg.sh restart    # restart
+/jffs/addons/amneziawg/amneziawg.sh status     # status (JSON)
+/jffs/addons/amneziawg/amneziawg.sh update_geo # re-download the selected geo lists
+/jffs/addons/amneziawg/amneziawg.sh update     # update to the latest release
+awg show                                       # tunnel state
+cat /tmp/amneziawg/amneziawg.log               # addon log
 ```
 
 ## How to uninstall
 
 ```shell
-/jffs/addons/amneziawg/amneziawg.sh uninstall
-opkg remove amneziawg
+curl -fsSL https://raw.githubusercontent.com/stxlvn/asuswrt-merlin-amneziawg/main/install.sh | sh -s -- uninstall
 ```
+
+Settings (`awg_*` keys in `custom_settings.txt`) are kept for a reinstall; add `--purge` to delete them too.
 
 ## Architecture
 
 ```
-Internet <-- awg0 (tunnel) <-- iptables mangle AWG chain <-- br0 (LAN devices)
-                                        |
-                                ipset awg_dst (GeoIP CIDRs + DNS-resolved IPs)
-                                        |
-                                fwmark 0x100 -> routing table 300 -> awg0
+Internet <-- awg0 (tunnel) <-- mangle chain AWG (-i br+) <-- LAN devices
+                                  |   exclusions: router, every connected subnet, multicast, DHCP/NTP, VPN server
+                                  |   device rules (MAC/IP) -> RETURN
+                                  |   default policy
+                                  |
+                         AWG_GEO: ipset awg_geo (GeoIP + custom IPs) / awg_dns (dnsmasq answers)
+                                  |
+                         fwmark 0x100/0x100 -> routing table 300 -> awg0
 ```
+
+All rules live in the addon's own chains (`AWG`, `AWG_GEO`, `AWG_MSS`, `AWG_IN`, `AWG_FWD`, `AWG_NAT`, `AWG_DNS`, `AWG6`),
+so stopping removes them completely. Nothing on the tunnel side can open a new connection to the router or into the LAN.
 
 | Component | Role |
 |-----------|------|
 | **amneziawg-go** | Userspace WireGuard daemon with AmneziaWG extensions |
-| **awg** | CLI tool for tunnel management (works with kernel and userspace) |
-| **amneziawg.sh** | Backend: lifecycle, firewall, routing, geo lists, DNS interception |
+| **awg** | CLI tool for tunnel management |
+| **amneziawg.sh** | Backend: lifecycle, firewall, routing, geo lists, DNS interception, watchdog |
 | **amneziawg_page.asp** | Web UI addon page for Merlin |
+| **install.sh** | Install, update and uninstall |
 
 ## FAQ
 
 **Q: Telegram doesn't work through VPN?**
 
-A: Add `telegram` to GeoIP Service Lists. Telegram connects by IP, not DNS -- domain lists alone won't work.
+A: Add `telegram` to the GeoIP lists. Telegram connects by IP, not DNS -- domain lists alone won't work.
 
-**Q: Sites don't open on iPhone with VPN Geo policy?**
+**Q: Sites don't open on iPhone with the VPN (geo) policy?**
 
 A: iPhone uses encrypted DNS (DoH) which bypasses the router's dnsmasq. Set DNS manually: Settings > Wi-Fi > (i) > DNS > Manual > router IP only.
 
-**Q: Tunnel works for ping but not for websites?**
+**Q: Status says "No connection to the server"?**
 
-A: Restart the tunnel with a pause: `/jffs/addons/amneziawg/amneziawg.sh stop; sleep 5; /jffs/addons/amneziawg/amneziawg.sh start`
+A: The interface is up but there has been no handshake for over 3 minutes. Check the endpoint, keys and obfuscation values (they must match the server) and the log. The watchdog keeps retrying.
 
 **Q: How to add a custom service by IP?**
 
-A: Add CIDR ranges in Custom IPs field, e.g. `149.154.160.0/20,91.108.4.0/22` for Telegram.
+A: Add CIDR ranges in Custom IPs, e.g. `149.154.160.0/20,91.108.4.0/22` for Telegram.
 
 ## Credits
 

@@ -1,200 +1,137 @@
-#!/bin/bash
+#!/bin/sh
 # =============================================================
-# Build .ipk packages for AmneziaWG on Asuswrt-Merlin
-# Userspace-only (amneziawg-go), no kernel module needed
-# Builds for aarch64 (ARM64) and arm (ARM32)
+# Package output/* into Entware .ipk files (one per router arch)
+# and write output/SHA256SUMS. The version comes from AWG_VERSION in
+# addon/amneziawg.sh, the single place it is defined.
+#
+# Expects (from ./build.sh / the Dockerfile):
+#   output/amneziawg-go-aarch64  output/amneziawg-go-armv7  output/amneziawg-go-armv5
+#   output/awg-aarch64           output/awg-arm
+# Needs GNU tar (gtar on macOS: brew install gnu-tar).
 # =============================================================
-set -e
+set -eu
+cd "$(dirname "$0")"
+ROOT=$(pwd)
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+VERSION=$(sed -n 's/^AWG_VERSION="\([^"]*\)"$/\1/p' addon/amneziawg.sh)
+[ -n "$VERSION" ] || { echo "ERROR: AWG_VERSION not found in addon/amneziawg.sh" >&2; exit 1; }
+PKG_VERSION="$VERSION-1"
 
-PKG_NAME="amneziawg"
-PKG_VERSION="1.6.0-1"
+if command -v gtar >/dev/null 2>&1; then TAR=gtar; else TAR=tar; fi
+"$TAR" --version 2>/dev/null | grep -q 'GNU tar' || { echo "ERROR: GNU tar required" >&2; exit 1; }
 
-build_ipk(){
-    local arch="$1"
-    local go_bin="$2"
-    local awg_bin="$3"
-    local ipk_file="${PKG_NAME}_${PKG_VERSION}_${arch}.ipk"
+# Reproducible archives: fixed mtime, root ownership, sorted entries.
+: "${SOURCE_DATE_EPOCH:=$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
+TAR_OPTS="--format=gnu --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$SOURCE_DATE_EPOCH"
 
-    if [ ! -f "$go_bin" ]; then
-        echo "SKIP $arch: $go_bin not found"
-        return 1
-    fi
-    if [ ! -f "$awg_bin" ]; then
-        echo "SKIP $arch: $awg_bin not found"
-        return 1
-    fi
+tgz(){ # tgz <out.tar.gz> <dir> <entries...>
+    _out=$1 _dir=$2
+    shift 2
+    # shellcheck disable=SC2086
+    (cd "$_dir" && "$TAR" $TAR_OPTS -cf - "$@") | gzip -9n > "$_out"
+}
 
-    echo "Building $ipk_file ..."
-
-    WORK_DIR="$(mktemp -d)"
-
-    # --- debian-binary ---
-    echo "2.0" > "$WORK_DIR/debian-binary"
-
-    # --- control tarball ---
-    CONTROL_DIR="$WORK_DIR/control"
-    mkdir -p "$CONTROL_DIR"
-
-    local installed_size
-    installed_size=$(( $(wc -c < "$go_bin") / 1024 + $(wc -c < "$awg_bin") / 1024 ))
-
-    cat > "$CONTROL_DIR/control" << EOF
-Package: ${PKG_NAME}
-Version: ${PKG_VERSION}
+write_control(){ # <dir> <arch> <installed size KiB>
+    cat > "$1/control" <<EOF
+Package: amneziawg
+Version: $PKG_VERSION
 Section: net
-Architecture: ${arch}
-Maintainer: amneziawg-merlin
+Architecture: $2
+Maintainer: stxlvn
 Source: https://github.com/stxlvn/asuswrt-merlin-amneziawg
 Description: AmneziaWG VPN for Asuswrt-Merlin
- DPI-obfuscated WireGuard VPN with per-device policy routing
- and GeoIP/GeoSite selective routing for ASUS routers.
- Userspace implementation - works on any kernel version.
-Installed-Size: ${installed_size}
+ DPI-obfuscated WireGuard (AmneziaWG 2.0/3.x) with a web UI, per-device
+ policy routing and GeoIP/GeoSite selective routing. Userspace
+ amneziawg-go: works on any kernel version.
+Installed-Size: $3
 EOF
 
-    cat > "$CONTROL_DIR/postinst" << 'POSTEOF'
+    cat > "$1/postinst" <<'EOF'
 #!/bin/sh
-set -e
-for file in /opt/amneziawg/amneziawg-go /opt/amneziawg/awg; do
-    [ -f "$file" ] || { echo "ERROR: $file not found"; exit 1; }
-    chmod +x "$file"
+for f in /opt/amneziawg/amneziawg-go /opt/amneziawg/awg /opt/etc/init.d/S99amneziawg /jffs/addons/amneziawg/amneziawg.sh; do
+    [ -f "$f" ] || { echo "ERROR: $f missing"; exit 1; }
+    chmod 755 "$f"
 done
-chmod +x /opt/etc/init.d/S99amneziawg
-chmod +x /jffs/addons/amneziawg/amneziawg.sh
 ln -sf /opt/amneziawg/awg /opt/bin/awg
-
-# I1-I5 junk headers (optional AmneziaWG obfuscation fields) are stored
-# base64-encoded and need base64 (or openssl, or busybox's base64 applet) to
-# decode. Both base64 and openssl are optional Entware packages, so neither
-# is guaranteed present. NOTE: deliberately not calling `opkg install` here --
-# postinst runs INSIDE an active opkg transaction (opkg holds its own lock/
-# status-file state while running this script), and a reentrant opkg call
-# from within it corrupts that state and makes THIS SCRIPT ITSELF fail with
-# exit 255, leaving the package stuck "unconfigured" and retried (and
-# failing the same way) on every future unrelated opkg operation. If no
-# decoder is available, amneziawg.sh's generate_config() self-heals with its
-# own opkg install the first time it's actually needed -- safe there since
-# it never runs inside an opkg transaction.
-if ! (command -v base64 >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 || \
-      { command -v busybox >/dev/null 2>&1 && echo dGVzdA== | busybox base64 -d >/dev/null 2>&1; }); then
-    echo "No base64 decoder found -- will be auto-installed on first use of I1-I5 (or run 'opkg install coreutils-base64' yourself)"
-fi
-mkdir -p /opt/amneziawg/geo/geoip /opt/amneziawg/geo/domains
-mkdir -p -m 700 /var/run/amneziawg
-mkdir -p /dev/net
-mknod -m 600 /dev/net/tun c 10 200 2>/dev/null || true
-chmod 600 /dev/net/tun 2>/dev/null || true
-
-# Vanilla in-kernel "wireguard" (stock WireGuard, no AmneziaWG obfuscation
-# support) must never be delegated to -- see amneziawg.sh do_start() for
-# why. Blacklist it here too so it's out of the way even before first start.
-mkdir -p /etc/modprobe.d
-echo "blacklist wireguard" > /etc/modprobe.d/blacklist-wireguard.conf
-lsmod | grep -q '^wireguard ' && rmmod wireguard 2>/dev/null || true
+mkdir -p /opt/amneziawg/geo/geoip /opt/amneziawg/geo/services
+# Stock in-kernel WireGuard must never take over awg0 (no obfuscation).
+mkdir -p /etc/modprobe.d && echo "blacklist wireguard" > /etc/modprobe.d/blacklist-wireguard.conf
+lsmod 2>/dev/null | grep -q '^wireguard ' && rmmod wireguard 2>/dev/null
 if [ -f /usr/sbin/helper.sh ]; then
     /jffs/addons/amneziawg/amneziawg.sh install_page || true
 fi
-echo ""
-echo "============================================"
-echo "  AmneziaWG installed!"
-echo "============================================"
-echo "  Web UI:  VPN > AmneziaWG"
-echo "  Start:   /opt/etc/init.d/S99amneziawg start"
-echo ""
-POSTEOF
-    chmod 755 "$CONTROL_DIR/postinst"
+exit 0
+EOF
 
-    cat > "$CONTROL_DIR/prerm" << 'PRERMEOF'
+    # opkg runs prerm with "upgrade" on some builds: only wipe on removal,
+    # otherwise every update threw away the downloaded geo lists.
+    cat > "$1/prerm" <<'EOF'
 #!/bin/sh
-if [ -f /jffs/addons/amneziawg/amneziawg.sh ]; then
-    /jffs/addons/amneziawg/amneziawg.sh stop 2>/dev/null || true
-    /jffs/addons/amneziawg/amneziawg.sh uninstall 2>/dev/null || true
+case "$1" in
+    upgrade) exit 0 ;;
+esac
+if [ -x /jffs/addons/amneziawg/amneziawg.sh ]; then
+    /jffs/addons/amneziawg/amneziawg.sh uninstall >/dev/null 2>&1 || true
 fi
 rm -f /opt/bin/awg
 rm -rf /opt/amneziawg
 exit 0
-PRERMEOF
-    chmod 755 "$CONTROL_DIR/prerm"
-
-    : > "$CONTROL_DIR/conffiles"
-
-    cd "$CONTROL_DIR"
-    gtar czf "$WORK_DIR/control.tar.gz" --format=gnu ./control ./postinst ./prerm ./conffiles
-    cd - > /dev/null
-
-    # --- data tarball ---
-    DATA_DIR="$WORK_DIR/data"
-    mkdir -p "$DATA_DIR/opt/amneziawg"
-    mkdir -p "$DATA_DIR/opt/bin"
-    mkdir -p "$DATA_DIR/opt/etc/init.d"
-    mkdir -p "$DATA_DIR/jffs/addons/amneziawg"
-
-    cp "$go_bin"                     "$DATA_DIR/opt/amneziawg/amneziawg-go"
-    cp "$awg_bin"                    "$DATA_DIR/opt/amneziawg/awg"
-    cp addon/amneziawg.sh            "$DATA_DIR/jffs/addons/amneziawg/amneziawg.sh"
-    cp addon/amneziawg_page.asp      "$DATA_DIR/jffs/addons/amneziawg/amneziawg_page.asp"
-
-    chmod 755 "$DATA_DIR/opt/amneziawg/amneziawg-go"
-    chmod 755 "$DATA_DIR/opt/amneziawg/awg"
-    chmod 755 "$DATA_DIR/jffs/addons/amneziawg/amneziawg.sh"
-    chmod 644 "$DATA_DIR/jffs/addons/amneziawg/amneziawg_page.asp"
-
-    cd "$DATA_DIR/opt/bin"
-    ln -sf ../amneziawg/awg awg
-    cd - > /dev/null
-
-    cat > "$DATA_DIR/opt/etc/init.d/S99amneziawg" << 'INITEOF'
-#!/bin/sh
-
-case "$1" in
-    start)
-        /jffs/addons/amneziawg/amneziawg.sh start
-        ;;
-    stop)
-        /jffs/addons/amneziawg/amneziawg.sh stop
-        ;;
-    restart)
-        /jffs/addons/amneziawg/amneziawg.sh restart
-        ;;
-    *)
-        echo "Usage: $0 {start|stop|restart}"
-        exit 1
-        ;;
-esac
-INITEOF
-    chmod 755 "$DATA_DIR/opt/etc/init.d/S99amneziawg"
-
-    cd "$DATA_DIR"
-    gtar czf "$WORK_DIR/data.tar.gz" --format=gnu ./opt ./jffs
-    cd - > /dev/null
-
-    # --- Assemble .ipk (tar.gz format — Entware opkg uses tar.gz, not ar) ---
-    cd "$WORK_DIR"
-    mkdir -p "$SCRIPT_DIR/output"
-    gtar czf "$SCRIPT_DIR/output/$ipk_file" --format=gnu ./debian-binary ./data.tar.gz ./control.tar.gz
-    cd "$SCRIPT_DIR"
-
-    rm -rf "$WORK_DIR"
-
-    echo "  -> output/$ipk_file ($(ls -lh "output/$ipk_file" | awk '{print $5}'))"
+EOF
+    : > "$1/conffiles"
+    chmod 755 "$1/postinst" "$1/prerm"
 }
 
-echo "=== AmneziaWG .ipk builder ==="
-echo ""
+build_ipk(){ # <entware arch> <amneziawg-go binary> <awg binary>
+    _arch=$1 _go=output/$2 _awg=output/$3
+    _ipk="amneziawg_${PKG_VERSION}_${_arch}.ipk"
+    for _f in "$_go" "$_awg"; do
+        [ -f "$_f" ] || { echo "ERROR: $_f not found (run ./build.sh)" >&2; return 1; }
+    done
 
-# Build aarch64 (ARM64) — GT-AX11000, RT-AX86U, RT-AX88U, etc.
-build_ipk "aarch64-3.10" "output/amneziawg-go" "output/awg" || true
+    _work=$(mktemp -d)
+    _data="$_work/data"
+    mkdir -p "$_data/opt/amneziawg" "$_data/opt/etc/init.d" "$_data/jffs/addons/amneziawg" "$_work/control"
 
-# Build arm (ARM32, GOARM=5) — RT-AC68U, RT-AC66U, older ARM routers
-build_ipk "armv7-2.6" "output/amneziawg-go-arm5" "output/awg-arm" || true
+    install -m 755 "$_go" "$_data/opt/amneziawg/amneziawg-go"
+    install -m 755 "$_awg" "$_data/opt/amneziawg/awg"
+    install -m 755 addon/amneziawg.sh "$_data/jffs/addons/amneziawg/amneziawg.sh"
+    install -m 644 addon/amneziawg_page.asp "$_data/jffs/addons/amneziawg/amneziawg_page.asp"
+    cat > "$_data/opt/etc/init.d/S99amneziawg" <<'EOF'
+#!/bin/sh
+# Entware init: "start" runs at boot (post-mount). It returns at once and
+# brings the tunnel up in the background once the WAN has a default route.
+case "$1" in
+    start)   /jffs/addons/amneziawg/amneziawg.sh boot ;;
+    stop)    /jffs/addons/amneziawg/amneziawg.sh stop ;;
+    restart) /jffs/addons/amneziawg/amneziawg.sh restart ;;
+    status)  /jffs/addons/amneziawg/amneziawg.sh status ;;
+    *)       echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
+EOF
+    chmod 755 "$_data/opt/etc/init.d/S99amneziawg"
 
-# Build arm (ARM32, newer Entware/HND) — RT-AX56U, RT-AX58U, etc.
-build_ipk "armv7-3.2" "output/amneziawg-go-arm" "output/awg-arm" || true
+    _size=$(( ($(wc -c < "$_go") + $(wc -c < "$_awg") + $(wc -c < addon/amneziawg.sh) + $(wc -c < addon/amneziawg_page.asp)) / 1024 ))
+    write_control "$_work/control" "$_arch" "$_size"
+    echo "2.0" > "$_work/debian-binary"
 
-echo ""
-echo "Done. Install on router:"
-echo "  scp output/<package>.ipk admin@<router>:/tmp/"
-echo "  opkg install /tmp/<package>.ipk"
+    tgz "$_work/control.tar.gz" "$_work/control" ./control ./postinst ./prerm ./conffiles
+    tgz "$_work/data.tar.gz" "$_data" ./jffs ./opt
+    # Entware opkg reads .ipk as tar.gz (not the Debian ar format)
+    tgz "$ROOT/output/$_ipk" "$_work" ./debian-binary ./control.tar.gz ./data.tar.gz
+    rm -rf "$_work"
+    echo "  output/$_ipk ($(wc -c < "output/$_ipk") bytes)"
+}
+
+echo "Packaging AmneziaWG $PKG_VERSION"
+rm -f output/amneziawg_*.ipk output/SHA256SUMS
+build_ipk aarch64-3.10 amneziawg-go-aarch64 awg-aarch64   # GT-AX11000, RT-AX86U, RT-AX88U, ...
+build_ipk armv7-3.2    amneziawg-go-armv7   awg-arm       # RT-AX56U, RT-AX58U, other HND ARM32
+build_ipk armv7-2.6    amneziawg-go-armv5   awg-arm       # RT-AC68U, RT-AC66U and older ARM
+
+cd output
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum amneziawg_*.ipk > SHA256SUMS
+else
+    shasum -a 256 amneziawg_*.ipk > SHA256SUMS
+fi
+echo "  output/SHA256SUMS"

@@ -14,47 +14,53 @@ version, no kernel module or module rebuild required per firmware update.
 
 Supports both **AmneziaWG 2.0** (Jc/Jmin/Jmax/S1-S4/H1-H4/I1-I5 obfuscation) and **AmneziaWG 3.0**
 (HeaderProtectionKey/ContentPaddingAddition/RekeyAfterTime/RekeyTimeout/RejectAfterTime/
-KeepaliveTimeout/MaxHandshakeAttempts) -- the 3.0 fields are optional and only emitted into the
-generated config if the corresponding settings are non-empty, so a 2.0-only server config keeps
-working unchanged.
+KeepaliveTimeout/MaxHandshakeAttempts) and **3.1** (RandomTrailers/DisableCookies) -- the 3.x fields are
+optional and only emitted into the generated config if the corresponding settings are non-empty, so a
+2.0-only server config keeps working unchanged.
 
 ## Build
 
-Two independent binaries are cross-compiled and shipped per architecture:
+Everything is built by one multi-stage `Dockerfile`; `./build.sh` runs it and then `./build-ipk.sh`:
 
-- `amneziawg-go` -- pure Go, no C toolchain or router-specific files needed:
-  ```bash
-  git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-go.git
-  cd amneziawg-go
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o amneziawg-go        # aarch64-3.10
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -ldflags="-s -w" -o amneziawg-go-arm5  # armv7-2.6
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o amneziawg-go-arm   # armv7-3.2
-  ```
-  Optional, for the lower-RAM models in the support list (256-512MB): bound amneziawg-go's
-  buffer pools before building, then launch the daemon with `GOMEMLIMIT=320MiB GOGC=20` (already
-  done in `do_start`) -- otherwise the pools grow unbounded under sustained high-throughput
-  traffic. Ported from advocdiaboly/asuswrt-merlin-amneziawg@ea58f06 (Dmitry Fomin):
-  ```bash
-  sed -i 's/PreallocatedBuffersPerPool = 0/PreallocatedBuffersPerPool = 1024/' device/queueconstants_default.go
-  ```
-- `awg` (amneziawg-tools CLI) -- C, needs a matching cross toolchain per arch. Its Makefile does
-  **not** depend on kernel headers/config at all (that's only relevant for a kernel-module build,
-  which this project does not use) -- only a working `CC`/`LD`/`AR` and libc:
-  - aarch64: Broadcom HND toolchain via `./build.sh` (see `Dockerfile`) -- downloads
-    `am-toolchains` (gcc 5.5 / glibc 2.26), needs `libc6-i386 lib32stdc++6 lib32z1` on the build
-    host since the toolchain binaries are 32-bit x86.
-  - ARM32 (both `armv7-2.6` and `armv7-3.2`, one static binary covers both): `Dockerfile.arm32`,
-    self-contained musl.cc cross-toolchain, no router-specific files needed.
+```bash
+./build.sh   # -> output/amneziawg_<ver>-1_{aarch64-3.10,armv7-3.2,armv7-2.6}.ipk + output/SHA256SUMS
+```
 
-Pin the `amneziawg-tools` tag to whatever upstream tag introduced the feature set you need (e.g.
-3.0 support landed after `v1.0.20260618`, in the `v3.0.*` tag series) -- check
-`amnezia-vpn/amneziawg-tools` tags/`src/config.c` if config fields silently fail to apply.
-The same 3.0 UAPI keys (`header_protection_key`, `content_padding_addition`, `rekey_after_time`,
-etc.) must also exist in `device/uapi.go` on the `amneziawg-go` side -- an old `amneziawg-go`
-build paired with a new `awg` CLI fails `setconf` with `IPC error -22: invalid UAPI device key: s3`
-(or similar) because the daemon doesn't recognize a key the CLI is now sending. Always build
-`amneziawg-go` from a `git clone` done at the same time as `amneziawg-tools`, not a long-stale
-local checkout -- version drift between the two is silent until you set a 3.0-only field.
+- `amneziawg-go`: pure Go, cross-compiled for arm64, arm GOARM=7 (armv7-3.2) and arm GOARM=5 (armv7-2.6),
+  with `PreallocatedBuffersPerPool` patched from 0 to 1024 (see the load-crash section below).
+- `awg` (amneziawg-tools CLI): static musl binaries from the musl.cc `aarch64-linux-musl` and
+  `arm-linux-musleabi` (soft-float) toolchains, pinned by SHA-512. awg needs no kernel headers or router
+  toolchain; a static musl binary runs on every Merlin userland. (Up to 1.6.0 the aarch64 awg was built with
+  the Broadcom HND toolchain against a Merlin kernel tree, and ARM32 had a separate Dockerfile.arm32.)
+- Version pins are ONLY in the `Dockerfile`: `AWG_GO_REF`/`AWG_GO_COMMIT` and `AWG_TOOLS_REF`/`AWG_TOOLS_COMMIT`
+  (tag + full commit SHA, checked after clone). Bump both repos together.
+- The package version is `AWG_VERSION` in `addon/amneziawg.sh` (single source: `build-ipk.sh` reads it,
+  the release workflow checks that the tag matches it).
+- `.github/workflows/ci.yml`: shellcheck, page JS check, tests under dash and busybox, Docker build.
+  `.github/workflows/release.yml`: on tag `vX.Y.Z` builds and creates a DRAFT release with the ipks,
+  `SHA256SUMS` and `install.sh`.
+
+The AWG 3.x UAPI keys (`header_protection_key`, `content_padding_addition`, `rekey_after_time`,
+`random_trailers`, `disable_cookies`, ...) must exist in `device/uapi.go` of the `amneziawg-go` build: an old
+daemon paired with a new `awg` fails `setconf` with `IPC error -22: invalid UAPI device key`. awg parses
+Jc/Jmin/Jmax/S1-S4 as uint16, H1-H4 as uint32 ranges, the 3.0 timing/padding fields as uint16 ranges and
+RandomTrailers/DisableCookies as on/off/0/1 (`true`/`false` is rejected; the backend normalises it).
+amneziawg-go v3.1.20261116+ rejects Jmin > Jmax.
+
+## Tests
+
+```bash
+python3 tests/test_backend.py    # amneziawg.sh against tests/sim.py (stateful iptables/ipset/ip/awg/cru stubs)
+python3 tests/test_installer.py  # install.sh against stubbed opkg/curl/nvram (no network)
+python3 tests/check_page.py      # node --check on the page's inline JS
+node tests/page_logic.js         # page logic under a DOM stub (import, save, I1-I5 migration)
+AWG_TEST_SHELL="busybox sh" python3 tests/test_backend.py   # closest to the router
+```
+
+The backend takes every path from the environment (`ADDON_DIR`, `AWG_DIR`, `SETTINGS`, `WWW_DIR`, `RUN_DIR`,
+`SYS_ROOT` for /proc, /dev, /etc and /tmp files, ...) so tests run it against a fake root; `AWG_SOURCE_ONLY=1`
+sources it without running `main`. The simulator is strict where the real tools are (jump to a missing chain,
+deleting a referenced chain, destroying an ipset a rule still uses), so teardown-order bugs fail the tests.
 
 ### The traceless load-crash (root-caused, fixed in v1.5.0)
 
@@ -97,64 +103,71 @@ directly against the kernel module (`ip link add type wireguard`). `do_start()` 
 unloads this module every start, and `postinst` does the same at install time, to force pure
 userspace operation unconditionally.
 
-```bash
-./build-ipk.sh   # packages output/* into output/amneziawg_<ver>_<arch>.ipk
-```
-
 ## Architecture
 
 ### Router-side components
 
-**`addon/amneziawg.sh`** -- Main backend script (runs on router). Handles:
-- Interface lifecycle: `start`/`stop`/`restart` (spawns `amneziawg-go`, `awg setconf`, `ip link`,
-  iptables, ip rule)
-- Config generation from Merlin's `custom_settings.txt` (key prefix: `awg_*`) in `generate_config()`
-- Per-device routing policy: `vpn_all`, `vpn_geo`, `direct` via ip rules + iptables mangle marks
-- GeoIP/GeoSite: downloads per-service domain/CIDR lists from itdoginfo/allow-domains, populates
-  ipset (`awg_dst`) + dnsmasq ipset rules
-- Web UI addon mounting via Merlin Addons API (`am_get_webui_page`, menuTree.js bind mount)
-- Service event dispatch (called from `/jffs/scripts/service-event`)
-- Watchdog (cron every 5 min): restarts the tunnel if the interface/process is gone or traffic
-  stops passing
+**`addon/amneziawg.sh`** -- backend (runs on the router):
+- Lifecycle: `start` (manual: waits up to 60 s for a handshake, rolls back on failure), `boot` (from the Entware
+  init script: waits for a default route, starts in the background, no rollback, honours `awg_autostart`), `stop`,
+  `restart`, `watchdog` (cron every 5 min; restarts only when the daemon/interface is gone or there has been no
+  handshake for 180 s, never on a lost ping alone), `wan_event` (starts a wanted tunnel when the WAN connects),
+  `firewall_restart`.
+- Settings: all `awg_*` keys of Merlin's `custom_settings.txt` are read with ONE awk call into `S_<key>` vars
+  (`setting <key>`). I1-I5 are stored base64, one key per field (`awg_i1_b64`..`awg_i5_b64`); `awg_initdata`
+  (<= 1.6.0, all five in one blob) is only read while no per-field key is set. base64 is decoded in awk.
+- `gen_config` writes `awg0.conf` + `awg0.env` (IPv4 addresses, MTU) and sets `CONFIG_CHANGED`; Apply restarts a
+  running tunnel only when that changed, otherwise it just re-applies routing.
+- Firewall: own chains only -- mangle `AWG` (hooked `PREROUTING -i br+`), `AWG_GEO`, `AWG_MSS`; filter `AWG_IN`
+  (`INPUT -i awg0`: established only), `AWG_FWD` (QUIC reject, DoT/DoH rejects BEFORE `-o awg0 ACCEPT`, new
+  connections from awg0 dropped); nat `AWG_NAT` (MASQUERADE), `AWG_DNS` (REDIRECT 53); ip6tables `AWG6`.
+  Every device rule ends with its own RETURN (MARK does not stop a chain). Marks are `0x100/0x100`.
+- ipsets: `awg_geo` (selected GeoIP lists + custom IPs, rebuilt by restore into a temp set + swap), `awg_dns` and
+  `awg_dns6` (filled by dnsmasq, kept across re-applies, destroyed on stop).
+- dnsmasq: the include is built in one awk pass; full restart only when it changed, SIGHUP when only the set is
+  new, nothing otherwise. At most 300 domains are pre-resolved.
+- Web UI ops: the page sends `awg<action>_<token>`; the backend writes `$RUN_DIR/op` and the status JSON `op`
+  field; the page waits for `op.id == token`.
+- Status: `/www/user/awg_status.htm`, JSON from one awk program with proper escaping, written atomically.
+- Log: `/tmp/amneziawg/amneziawg.log` (+ syslog tag `amneziawg`); daemon stderr in `/tmp/amneziawg/daemon.log`
+  (`LOG_LEVEL=error`, so a Go runtime crash is no longer lost to /dev/null).
 
-**`addon/amneziawg_page.asp`** -- Web UI page (ROG-styled ASP). Communicates with backend via
-Merlin's `httpApi` custom settings and service events (`awgstart`, `awgstop`, `awgsaveconf`,
-`awgupdategeo`). Reads status from `/www/user/awg_status.htm` (JSON). `parseConfig()` auto-detects
-both 2.0 and 3.0 fields when importing a `.conf` file.
+**`addon/amneziawg_page.asp`** -- web UI (ROG-styled ASP). One `runOp()` drives every action; field lists are
+the `CONFIG_FIELDS` / `CONF_IFACE_KEYS` / `CONF_PEER_KEYS` constants; `parseConfig()` imports 2.0/3.0/3.1 + MTU.
 
-**`install.sh` / `install-online.sh`** -- One-shot installers (run on router via SSH).
+**`install.sh`** -- curl | sh installer/updater/uninstaller. Picks the asset for the router's opkg arch, verifies
+SHA-256 (GitHub API asset digest, or the release's `SHA256SUMS`), stops/starts a running tunnel around
+`opkg install`. The backend's `update` command downloads and runs it from a /tmp copy of itself.
+**`install-online.sh`** -- shim for old links.
 
 ### Key paths on router
-- `/opt/amneziawg/` -- `amneziawg-go`, `awg`, generated `awg0.conf`, `clients.list`, `geo/`
-- `/opt/amneziawg/geo/geoip/*.cidr` -- per-service IP ranges (itdoginfo/allow-domains, Subnets/IPv4)
-- `/opt/amneziawg/geo/services/*.txt` -- cached per-service domain lists (itdoginfo/allow-domains,
-  Services/), downloaded once by `download_all_geo()`
-- `/opt/amneziawg/geo/domains/geosite_*.txt` -- subset of the above actually selected via the
-  `awg_geosite_services` setting, copied in at `setup_firewall()` time and fed to dnsmasq
+- `/opt/amneziawg/` -- `amneziawg-go`, `awg`, generated `awg0.conf`, `awg0.env`, `dnsmasq_awg.conf`, `geo/`
+- `/opt/amneziawg/geo/geoip/<svc>.cidr`, `/opt/amneziawg/geo/services/<svc>.txt` -- downloaded lists (selected
+  ones only), already filtered to valid CIDRs / domains
 - `/jffs/addons/amneziawg/` -- addon script + ASP page
-- `/jffs/configs/dnsmasq.conf.add` -- domain-based routing rules (`conf-file=` include, generated
-  from `$GEO_DIR/dnsmasq_awg.conf`)
-- `/jffs/addons/custom_settings.txt` -- Merlin settings store (all keys prefixed `awg_`)
+- `/tmp/amneziawg/` -- lock, op file, log, `wanted` flag (tunnel should be up), counters
+- `/jffs/configs/dnsmasq.conf.add` -- `conf-file=` include line
+- `/jffs/addons/custom_settings.txt` -- Merlin settings store (keys prefixed `awg_`)
 
 ### Routing model
-Three policies per device: `vpn_all` (ip rule -> table 300), `vpn_geo` (iptables fwmark 0x100 +
-ipset match -> table 300), `direct`. Default policy applies to unlisted devices. Route table 300,
-fwmark 0x100.
+Three policies per device: `vpn_all`, `vpn_geo`, `direct`, matched by MAC (preferred) or IP; the default policy
+applies to everyone else. Route table 300 (`default dev awg0`), `ip rule fwmark 0x100/0x100 lookup 300 prio 98`,
+`ip rule from <awg0 addr> lookup 300 prio 100`.
 
 ### GeoIP/GeoSite source
-Lists come from [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) (plain-text,
-one entry per line, no parsing needed). GeoIP (`GEOIP_SERVICES`) only pulls `Subnets/IPv4/<svc>.lst`.
-GeoSite (`GEOSITE_SERVICES`) is a flat namespace across three directory shapes in that repo, resolved
-by `geosite_list_path()` in `amneziawg.sh`:
+Lists come from [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) (plain text, one entry per
+line). GeoIP (`GEOIP_SERVICES`) only pulls `Subnets/IPv4/<svc>.lst`. GeoSite (`GEOSITE_SERVICES`) is a flat
+namespace across three directory shapes, resolved by `geosite_path()`:
 - per-service domain lists -- `Services/<svc>.lst` (default case)
 - domain categories (`anime block geoblock hodca news porn`) -- `Categories/<name>.lst`
-- curated country bundles (`ru_inside ru_outside ua_inside`) -- `Russia/inside-raw.lst`,
-  `Russia/outside-raw.lst`, `Ukraine/inside-raw.lst`
-Names in both lists must match filenames actually present upstream -- not every domain-list service
-has a matching subnet list (e.g. CDN-fronted services like `youtube`/`google_ai`/`tiktok` are
-domain-only, no stable IP ranges), and category/country names only exist on the GeoSite side.
+- country bundles (`ru_inside ru_outside ua_inside`) -- `Russia/inside-raw.lst`, `Russia/outside-raw.lst`,
+  `Ukraine/inside-raw.lst`
+Names must match files present upstream; the web page keeps the same two lists (`geoIpList`, `geoSiteList`).
 
 ## Shell scripting notes
 
-All router-side scripts must be POSIX sh (busybox ash) -- no bashisms. The router runs BusyBox with
-limited coreutils. `local` is supported by ash but keep variable scoping explicit and avoid arrays.
+All router-side scripts must be POSIX sh (busybox ash): no bashisms, no `local` (the backend uses `_`-prefixed
+globals), no arrays, no `sort -s`, no `tr` character classes (busybox `tr` corrupted them once). Prefer one awk
+pass over per-line forks: the router CPU is slow. Never `kill` a pid read from `pidof` (use `killall`), never
+call `nvram get` unguarded on a repeating path (`nvram_get_safe`), and remember that `$$` is the parent's pid
+inside `( ... ) &` (use `mypid`).

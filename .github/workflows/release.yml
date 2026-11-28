@@ -1,0 +1,47 @@
+name: Release
+
+# Push a tag vX.Y.Z that matches AWG_VERSION in addon/amneziawg.sh.
+# The workflow builds everything and creates a DRAFT release; publish it
+# by hand after a look (the installer only sees published releases).
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: tag matches AWG_VERSION
+        run: |
+          v=$(sed -n 's/^AWG_VERSION="\([^"]*\)"$/\1/p' addon/amneziawg.sh)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != AWG_VERSION $v"; exit 1; }
+      - name: tests
+        run: python3 tests/test_backend.py && python3 tests/test_installer.py
+      - name: build
+        run: ./build.sh
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          # release notes = this version's section of CHANGELOG.md
+          awk -v h="## $v" '$0 == h { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no '## $v' section in CHANGELOG.md"; exit 1; }
+          {
+            echo
+            echo "## Установка / обновление"
+            echo
+            echo '```'
+            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh"
+            echo '```'
+            echo
+            echo "SHA-256 пакетов: \`SHA256SUMS\`"
+          } >> notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md \
+            output/*.ipk output/SHA256SUMS install.sh

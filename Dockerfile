@@ -1,125 +1,65 @@
+# syntax=docker/dockerfile:1
 # =============================================================
-# AmneziaWG kernel module builder for ASUS GT-AX11000
-# Merlin 388.11 | Kernel 4.1.51 | aarch64
+# Builds every router binary for AmneziaWG on Asuswrt-Merlin:
+#   amneziawg-go  (userspace daemon, pure Go)   -> aarch64, armv7 (GOARM=7), armv5 (GOARM=5)
+#   awg           (amneziawg-tools CLI, C)      -> aarch64, arm (static musl, soft-float)
+# No kernel sources, no router toolchain: awg does not need kernel headers,
+# and static musl binaries run on every Merlin glibc/uClibc userland.
+#
+#   DOCKER_BUILDKIT=1 docker build --output type=local,dest=output .
+#
+# Version pins live here only. Bump AWG_GO_REF/AWG_GO_COMMIT and
+# AWG_TOOLS_REF/AWG_TOOLS_COMMIT together: a new awg CLI sending a UAPI key
+# an older daemon does not know fails setconf with "invalid UAPI device key".
 # =============================================================
-FROM --platform=linux/amd64 ubuntu:20.04 AS builder
+ARG GO_VERSION=1.25
+ARG ALPINE_VERSION=3.20
 
-ARG DEBIAN_FRONTEND=noninteractive
-ARG MERLIN_TAG=3004.388.11
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS go-build
+ARG AWG_GO_REF=v3.1.20261116
+ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
+RUN apk add --no-cache git
+WORKDIR /src
+RUN git clone --depth 1 --branch "$AWG_GO_REF" https://github.com/amnezia-vpn/amneziawg-go.git . && \
+    test "$(git rev-parse HEAD)" = "$AWG_GO_COMMIT"
+# Bound the buffer pools. Upstream ships 0 ("Disable and allow for infinite
+# memory growth"); under sustained load on 32-bit ARM the Go heap then runs
+# out of address space and the daemon dies with no kernel trace.
+# Ported from advocdiaboly/asuswrt-merlin-amneziawg@ea58f06 (Dmitry Fomin).
+RUN sed -i 's/PreallocatedBuffersPerPool = 0 /PreallocatedBuffersPerPool = 1024 /' device/queueconstants_default.go && \
+    grep -q 'PreallocatedBuffersPerPool = 1024' device/queueconstants_default.go
+RUN go mod download
+ENV CGO_ENABLED=0 GOOS=linux GOFLAGS=-trimpath
+RUN mkdir /out && \
+    GOARCH=arm64          go build -ldflags="-s -w -buildid=" -o /out/amneziawg-go-aarch64 . && \
+    GOARCH=arm   GOARM=7  go build -ldflags="-s -w -buildid=" -o /out/amneziawg-go-armv7 . && \
+    GOARCH=arm   GOARM=5  go build -ldflags="-s -w -buildid=" -o /out/amneziawg-go-armv5 .
 
-# --- Build dependencies ---
-# libc6-i386: toolchain binaries are 32-bit x86
-RUN dpkg --add-architecture i386 && \
-    apt-get update && apt-get install -y \
-    git build-essential bc libncurses5-dev \
-    libelf-dev libssl-dev wget curl file \
-    gawk flex bison cpio rsync unzip xz-utils \
-    libc6-i386 lib32stdc++6 lib32z1 \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-
-# =============================================================
-# 1. Broadcom HND aarch64 toolchain (sparse checkout)
-# =============================================================
-RUN git clone --depth 1 --filter=blob:none \
-        https://github.com/RMerl/am-toolchains.git && \
-    cd am-toolchains && \
-    git sparse-checkout init --cone && \
-    git sparse-checkout set \
-        brcm-arm-hnd/crosstools-aarch64-gcc-5.5-linux-4.1-glibc-2.26-binutils-2.28.1
-
-ENV TOOLCHAIN=/build/am-toolchains/brcm-arm-hnd/crosstools-aarch64-gcc-5.5-linux-4.1-glibc-2.26-binutils-2.28.1
-ENV PATH="${TOOLCHAIN}/usr/bin:${PATH}"
-ENV LD_LIBRARY_PATH="${TOOLCHAIN}/usr/lib:${TOOLCHAIN}/lib:/usr/lib/x86_64-linux-gnu"
-ENV CROSS_COMPILE=aarch64-buildroot-linux-gnu-
-ENV ARCH=arm64
-
-# Verify toolchain is functional
-RUN aarch64-buildroot-linux-gnu-gcc --version
-
-# =============================================================
-# 2. Kernel source from Merlin (Broadcom HND patched 4.1.x)
-#    Vanilla kernel.org source has different internal structures
-#    from Broadcom's modified kernel, causing module crashes.
-# =============================================================
-COPY merlin-kernel /build/kernel-src
-
-ENV KERNEL_SRC=/build/kernel-src
-
-# =============================================================
-# 3. Kernel config (extracted from router /proc/config.gz)
-# =============================================================
-COPY kernel.config ${KERNEL_SRC}/.config
-
-# Cross-compiler runtime dependencies (libmpc for cc1)
-# Download .deb directly to avoid apt-get update issues
-RUN curl -L http://security.ubuntu.com/ubuntu/pool/main/m/mpclib3/libmpc3_1.1.0-1_amd64.deb -o /tmp/libmpc3.deb && \
-    dpkg -i /tmp/libmpc3.deb && rm /tmp/libmpc3.deb
-
-# Prepare kernel build tree for out-of-tree modules
-# Fix Broadcom-specific references that point outside the kernel tree
-RUN cd ${KERNEL_SRC} && \
-    sed -i 's|^include ../../.config|BUILD_NAME=GT-AX11000|' Makefile && \
-    rm -rf kernel/configs && \
-    for d in net/netfilter/fltr net/sched/sch_cake; do \
-        rm -f "$d"; mkdir -p "$d"; touch "$d/Kconfig" "$d/Makefile"; \
+FROM --platform=linux/amd64 alpine:${ALPINE_VERSION} AS awg-build
+ARG AWG_TOOLS_REF=v3.1.20260812
+ARG AWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+RUN apk add --no-cache curl git make file
+# musl.cc cross toolchains, pinned by the SHA-512 musl.cc publishes
+WORKDIR /opt
+RUN curl -fsSLO https://musl.cc/aarch64-linux-musl-cross.tgz && \
+    curl -fsSLO https://musl.cc/arm-linux-musleabi-cross.tgz && \
+    printf '%s  %s\n' \
+      8695ff86979cdf30fbbcd33061711f5b1ebc3c48a87822b9ca56cde6d3a22abd4dab30fdcd1789ac27c6febbaeb9e5bde59d79d66552fae53d54cc1377a19272 aarch64-linux-musl-cross.tgz \
+      000e9e49a24ad581c2096c52dc28942688c422b8beed8c6b7c46f82029bbebae8e513118a44da36827907e215c6eca543b5d87da762ed6e37ead0a739ef403b7 arm-linux-musleabi-cross.tgz \
+      | sha512sum -c - && \
+    tar xzf aarch64-linux-musl-cross.tgz && tar xzf arm-linux-musleabi-cross.tgz && rm -f ./*.tgz
+WORKDIR /src
+RUN git clone --depth 1 --branch "$AWG_TOOLS_REF" https://github.com/amnezia-vpn/amneziawg-tools.git . && \
+    test "$(git rev-parse HEAD)" = "$AWG_TOOLS_COMMIT"
+RUN mkdir /out && cd src && \
+    for t in aarch64:aarch64-linux-musl arm:arm-linux-musleabi; do \
+        arch=${t%%:*}; tc=${t#*:}; \
+        make clean >/dev/null && \
+        make CC=/opt/$tc-cross/bin/$tc-gcc LDFLAGS=-static PLATFORM_CFLAGS= wg && \
+        /opt/$tc-cross/bin/$tc-strip -o /out/awg-$arch wg || exit 1; \
     done && \
-    mkdir -p ../../bcmdrivers && touch ../../bcmdrivers/Kconfig.autogen && \
-    touch Module.symvers && \
-    yes "" | make ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} oldconfig && \
-    make ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} modules_prepare && \
-    cat include/config/kernel.release
+    file /out/*
 
-# =============================================================
-# 4. Build AmneziaWG kernel module (amneziawg.ko)
-# =============================================================
-RUN git clone --depth 1 --branch v3.1.20260828 \
-        https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git
-
-# Build out-of-tree module against Merlin kernel
-RUN cd amneziawg-linux-kernel-module/src && \
-    make ARCH=arm64 \
-         CROSS_COMPILE=${CROSS_COMPILE} \
-         KERNELDIR=${KERNEL_SRC} \
-         BUILD_NAME=GT-AX11000 && \
-    echo "--- Module info ---" && \
-    file amneziawg.ko && \
-    strings amneziawg.ko | grep "vermagic="
-
-# =============================================================
-# 5. Build AmneziaWG tools (awg — аналог wg)
-# =============================================================
-RUN git clone --depth 1 --branch v3.1.20260812 \
-        https://github.com/amnezia-vpn/amneziawg-tools.git
-
-RUN cd amneziawg-tools/src && \
-    make CC=${CROSS_COMPILE}gcc \
-         LD=${CROSS_COMPILE}ld \
-         AR=${CROSS_COMPILE}ar \
-         PLATFORM_CFLAGS="" && \
-    echo "--- Tools info ---" && \
-    ls -la wg awg 2>/dev/null; true
-
-# =============================================================
-# 6. Collect artifacts
-# =============================================================
-RUN mkdir -p /output && \
-    cp amneziawg-linux-kernel-module/src/amneziawg.ko /output/ && \
-    # amneziawg-tools may produce "wg" or "awg" depending on version
-    (cp amneziawg-tools/src/awg /output/awg 2>/dev/null || \
-     cp amneziawg-tools/src/wg  /output/awg) && \
-    chmod +x /output/awg && \
-    echo "============================================" && \
-    echo "  BUILD COMPLETE" && \
-    echo "============================================" && \
-    echo "Module:" && \
-    file /output/amneziawg.ko && \
-    strings /output/amneziawg.ko | grep "vermagic=" && \
-    echo "Tool:" && \
-    file /output/awg && \
-    ls -lh /output/
-
-# --- Export stage (docker build --output) ---
 FROM scratch AS export
-COPY --from=builder /output/ /
+COPY --from=go-build /out/ /
+COPY --from=awg-build /out/ /

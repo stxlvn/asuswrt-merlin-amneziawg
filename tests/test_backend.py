@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Tests for addon/amneziawg.sh against simulated router commands (tests/sim.py).
+
+Run:   python3 tests/test_backend.py            (uses `sh` from PATH)
+       AWG_TEST_SHELL="busybox sh" python3 tests/test_backend.py
+CI runs it under dash and under busybox ash (with busybox awk/sed/grep
+first on PATH), which is what the router actually has.
+"""
+import base64
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SCRIPT = os.environ.get("AWG_TEST_SCRIPT") or os.path.join(ROOT, "addon", "amneziawg.sh")
+SHELL = shlex.split(os.environ.get("AWG_TEST_SHELL") or (shutil.which("sh") or "sh"))
+WIN = os.name == "nt"
+
+STUBS = ["iptables", "ip6tables", "ipset", "ip", "nvram", "cru", "logger", "service", "pidof",
+         "killall", "lsmod", "rmmod", "modprobe", "mknod", "mount", "umount", "ping", "nslookup",
+         "curl", "conntrack", "sleep"]
+
+KEY_A = base64.b64encode(bytes(range(32))).decode()
+KEY_B = base64.b64encode(bytes(range(1, 33))).decode()
+KEY_C = base64.b64encode(bytes(range(2, 34))).decode()
+KEY_D = base64.b64encode(bytes(range(3, 35))).decode()
+
+
+def fwd(p):
+    return p.replace("\\", "/")
+
+
+def posix(p):
+    p = fwd(p)
+    if WIN and len(p) > 1 and p[1] == ":":
+        return "/" + p[0].lower() + p[2:]
+    return p
+
+
+def b64(s):
+    return base64.b64encode(s.encode()).decode()
+
+
+class Router:
+    """A fake router file system + stub commands for one test."""
+
+    def __init__(self, settings=None, nvram=None):
+        self.t = tempfile.mkdtemp(prefix="awgtest-")
+        j = lambda *p: fwd(os.path.join(self.t, *p))
+        self.p = {
+            "ADDON_DIR": j("jffs", "addons", "amneziawg"),
+            "AWG_DIR": j("opt", "amneziawg"),
+            "SETTINGS": j("jffs", "addons", "custom_settings.txt"),
+            "WWW_DIR": j("www", "user"),
+            "RUN_DIR": j("tmp", "amneziawg"),
+            "JFFS_SCRIPTS": j("jffs", "scripts"),
+            "DNSMASQ_INCLUDE": j("jffs", "configs", "dnsmasq.conf.add"),
+            "DNSMASQ_ACTIVE_CONF": j("tmp", "etc", "dnsmasq.conf"),
+            "HELPER_SH": j("usr", "sbin", "helper.sh"),
+            "MENU_TREE": j("www", "require", "modules", "menuTree.js"),
+            "SYS_ROOT": j("sys"),
+            "GEO_BASE_URL": "https://raw.githubusercontent.com/itdoginfo/allow-domains/main",
+            "VERIFY_TIMEOUT": "3",
+        }
+        for k in ("ADDON_DIR", "AWG_DIR", "WWW_DIR", "JFFS_SCRIPTS", "RUN_DIR"):
+            os.makedirs(self.p[k], exist_ok=True)
+        for d in ("jffs/configs", "tmp/etc", "usr/sbin", "www/require/modules",
+                  "sys/proc/sys/net/ipv4/conf/all", "sys/tmp", "sim", "bin"):
+            os.makedirs(os.path.join(self.t, d), exist_ok=True)
+        self.write("sys/proc/sys/net/ipv4/conf/all/rp_filter", "1\n")
+        self.write("sys/proc/meminfo", "MemTotal:         512000 kB\n")
+        self.write("sys/proc/mounts", "")
+        self.write("www/require/modules/menuTree.js",
+                   '{url: "Advanced_VPN_OpenVPN.asp", tabName: "OpenVPN"},\n{url: "Other.asp", tabName: "X"},\n')
+        self.write("usr/sbin/helper.sh", textwrap.dedent("""\
+            am_get_webui_page(){ am_webui_page="user3.asp"; }
+            """))
+        self.sim = j("sim")
+        bindir = os.path.join(self.t, "bin")
+        for name in STUBS:
+            self._stub(os.path.join(bindir, name), name)
+        self._stub(os.path.join(self.p["AWG_DIR"], "awg"), "awg")
+        self._stub(os.path.join(self.p["AWG_DIR"], "amneziawg-go"), "amneziawg-go")
+        self.bindir = bindir
+        self.nvram = nvram or {}
+        self.set_settings(settings or {})
+
+    def _stub(self, path, name):
+        with open(path, "w", newline="\n") as f:
+            f.write('#!/bin/sh\nexec "$SIM_PYTHON" -I "$SIM_PY" %s "$@"\n' % name)
+        os.chmod(path, 0o755)
+
+    def write(self, rel, text):
+        path = os.path.join(self.t, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", newline="\n", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def set_settings(self, d):
+        with open(self.p["SETTINGS"], "w", newline="\n", encoding="utf-8") as f:
+            f.write("other_addon_key 1\n")
+            for k, v in d.items():
+                f.write("%s %s\n" % (k, v))
+
+    def env(self, extra=None):
+        e = dict(os.environ)
+        e.update(self.p)
+        e["AWG_PATH_PREFIX"] = posix(self.bindir)
+        e["PATH"] = self.bindir + os.pathsep + e.get("PATH", "")
+        e["SIM_DIR"] = self.sim
+        e["SIM_PY"] = fwd(os.path.join(HERE, "sim.py"))
+        e["SIM_PYTHON"] = fwd(sys.executable)
+        e["SIM_FIXTURES"] = fwd(os.path.join(HERE, "fixtures"))
+        for k, v in self.nvram.items():
+            e["SIM_NVRAM_" + k] = v
+        e.update(extra or {})
+        return e
+
+    def run(self, *args, extra=None, check=True):
+        r = subprocess.run(SHELL + [fwd(SCRIPT)] + list(args), env=self.env(extra),
+                           capture_output=True, text=True, timeout=600)
+        if check and r.returncode != 0:
+            raise AssertionError("amneziawg.sh %s -> %d\nstdout:%s\nstderr:%s\nlog:%s" % (
+                args, r.returncode, r.stdout, r.stderr, self.log()))
+        return r
+
+    def fn(self, code, extra=None, stdin=None):
+        """Run shell code with the script sourced (main is not executed)."""
+        e = self.env(dict(extra or {}, AWG_SOURCE_ONLY="1"))
+        r = subprocess.run(SHELL + ["-c", '. "$0"; ' + code, fwd(SCRIPT)], env=e, input=stdin,
+                           capture_output=True, text=True, timeout=600)
+        return r
+
+    def state(self):
+        path = os.path.join(self.sim, "state.json")
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def calls(self):
+        path = os.path.join(self.sim, "calls.log")
+        return self.read(path).splitlines() if os.path.exists(path) else []
+
+    def reset_calls(self):
+        path = os.path.join(self.sim, "calls.log")
+        if os.path.exists(path):
+            os.remove(path)
+
+    def log(self):
+        path = os.path.join(self.p["RUN_DIR"], "amneziawg.log")
+        return self.read(path) if os.path.exists(path) else ""
+
+    def status(self):
+        return json.loads(self.read(os.path.join(self.p["WWW_DIR"], "awg_status.htm")))
+
+    def conf(self):
+        return self.read(os.path.join(self.p["AWG_DIR"], "awg0.conf"))
+
+    def cleanup(self):
+        shutil.rmtree(self.t, ignore_errors=True)
+
+
+BASE = {
+    "awg_privatekey": KEY_A,
+    "awg_peer_pubkey": KEY_B,
+    "awg_peer_endpoint": "198.51.100.7:51820",
+    "awg_address": "10.8.1.2/32",
+    "awg_peer_allowedips": "0.0.0.0/0",
+    "awg_peer_keepalive": "25",
+}
+
+
+class Base(unittest.TestCase):
+    def router(self, settings=None, nvram=None):
+        r = Router(settings, nvram)
+        self.addCleanup(r.cleanup)
+        return r
+
+
+class TestHelpers(Base):
+    def test_settings_parsing_keeps_values_verbatim(self):
+        r = self.router({"awg_a": "it's a \"quoted\" value \\ with $HOME and `x`",
+                         "awg_b": "", "awg_c": "x y  z"})
+        res = r.fn('printf "[%s]" "$(setting awg_a)"; printf "[%s]" "$(setting awg_b)"; '
+                   'printf "[%s]" "$(setting awg_c)"; printf "[%s]" "$(setting awg_missing)"')
+        self.assertEqual(res.stdout, "[it's a \"quoted\" value \\ with $HOME and `x`][][x y  z][]", res.stderr)
+
+    def test_b64_decode_matches_python(self):
+        r = self.router()
+        for sample in ["I1 = <b 0x1234abcd><r 10><c><t>\nI2 = <r 64>\n", "a", "ab", "abc",
+                       "x" * 3000, "~!@#$%^&*()_+{}|:\"<>?"]:
+            res = r.fn("b64_decode", stdin=b64(sample))
+            self.assertEqual(res.stdout, sample, res.stderr)
+
+    def test_validators(self):
+        r = self.router()
+        cases = [
+            ("is_ipv4 192.168.1.1", 0), ("is_ipv4 256.1.1.1", 1), ("is_ipv4 1.2.3", 1),
+            ("is_ipv4 1.2.3.4.", 1), ("is_ipv4 1..2.3", 1), ("is_cidr4 10.0.0.0/8", 0),
+            ("is_cidr4 10.0.0.0/33", 1), ("is_mac AA:bb:cc:00:11:22", 0), ("is_mac AA:bb:cc:00:11", 1),
+            ("is_range 5-8", 0), ("is_range 8-5", 1), ("is_range 4294967295", 0),
+            ("is_range 4294967296", 1), ("is_range 70000 65535", 1), ("is_uint 012", 0),
+            ("is_wgkey %s" % KEY_A, 0), ("is_wgkey abc=", 1), ("norm_bool true", 0), ("norm_bool maybe", 1),
+        ]
+        for code, want in cases:
+            self.assertEqual(r.fn(code).returncode, want, code)
+
+    def test_endpoint_host(self):
+        r = self.router()
+        self.assertEqual(r.fn("endpoint_host vpn.example.com:51820").stdout, "vpn.example.com")
+        self.assertEqual(r.fn("endpoint_host '[2001:db8::1]:51820'").stdout, "2001:db8::1")
+
+    def test_clients_rules_keeps_last_device_and_puts_direct_first(self):
+        r = self.router({"awg_clients": "192.168.50.10,TV,vpn_all,;192.168.50.11,Phone,direct,AA:BB:CC:DD:EE:01;"
+                                        "bad,X,vpn_all,;192.168.50.12,PC,vpn_geo,"})
+        res = r.fn("clients_rules")
+        self.assertEqual(res.stdout.splitlines(), [
+            "direct mac AA:BB:CC:DD:EE:01 Phone",
+            "vpn_all ip 192.168.50.10 TV",
+            "vpn_geo ip 192.168.50.12 PC",
+        ], res.stderr)
+
+
+class TestConfig(Base):
+    def test_full_config_with_awg_3_1_fields(self):
+        s = dict(BASE)
+        s.update({
+            "awg_listenport": "51820", "awg_jc": "4", "awg_jmin": "40", "awg_jmax": "70",
+            "awg_s1": "20", "awg_s2": "30", "awg_s3": "15", "awg_s4": "18",
+            "awg_h1": "1-100", "awg_h2": "200", "awg_h3": "300", "awg_h4": "400-500",
+            "awg_i1_b64": b64("<b 0xdeadbeef><r 16>"), "awg_i3_b64": b64("<t>"),
+            "awg_header_protection_key": KEY_C, "awg_content_padding": "44-61",
+            "awg_rekey_after": "104-121", "awg_random_trailers": "true", "awg_disable_cookies": "0",
+            "awg_peer_psk": KEY_D, "awg_peer_allowedips": "0.0.0.0/0,::/0",
+            "awg_address": "10.8.1.2/32,fd42::2/128", "awg_mtu": "1376",
+        })
+        r = self.router(s)
+        res = r.fn("gen_config")
+        self.assertEqual(res.returncode, 0, res.stderr + r.log())
+        conf = r.conf()
+        for line in ["PrivateKey = " + KEY_A, "ListenPort = 51820", "Jc = 4", "Jmin = 40", "S3 = 15",
+                     "H1 = 1-100", "H4 = 400-500", "I1 = <b 0xdeadbeef><r 16>", "I3 = <t>",
+                     "HeaderProtectionKey = " + KEY_C, "ContentPaddingAddition = 44-61",
+                     "RekeyAfterTime = 104-121", "RandomTrailers = on", "DisableCookies = off",
+                     "PublicKey = " + KEY_B, "PresharedKey = " + KEY_D,
+                     "Endpoint = 198.51.100.7:51820", "AllowedIPs = 0.0.0.0/0, ::/0",
+                     "PersistentKeepalive = 25"]:
+            self.assertIn(line + "\n", conf)
+        self.assertNotIn("I2 =", conf)
+        self.assertIn("S1 = 20", conf)
+        envf = r.read(os.path.join(r.p["AWG_DIR"], "awg0.env"))
+        self.assertIn('ADDRESS="10.8.1.2/32"', envf)
+        self.assertIn('MTU="1376"', envf)
+
+    def test_small_s_values_clamped_with_header_protection(self):
+        s = dict(BASE, awg_s1="5", awg_s4="0", awg_header_protection_key=KEY_C)
+        r = self.router(s)
+        self.assertEqual(r.fn("gen_config").returncode, 0)
+        self.assertIn("S1 = 12\n", r.conf())
+        self.assertIn("S4 = 12\n", r.conf())
+
+    def test_rejects_bad_values(self):
+        bad = [
+            {"awg_jmin": "80", "awg_jmax": "70"},
+            {"awg_s1": "70000"},
+            {"awg_h1": "9-1"},
+            {"awg_random_trailers": "maybe"},
+            {"awg_peer_endpoint": "no-port"},
+            {"awg_peer_endpoint": "evil;rm -rf:51820"},
+            {"awg_privatekey": "short="},
+            {"awg_mtu": "100"},
+            {"awg_peer_allowedips": "0.0.0.0/0;reboot"},
+            {"awg_privatekey": ""},
+        ]
+        for extra in bad:
+            r = self.router(dict(BASE, **extra))
+            self.assertEqual(r.fn("gen_config").returncode, 1, extra)
+
+    def test_legacy_initdata_blob(self):
+        blob = b64("I1 = <b 0x01>\nI2 = <r 8>\r\nI3 = <c>\n")
+        r = self.router(dict(BASE, awg_initdata=blob))
+        self.assertEqual(r.fn("gen_config").returncode, 0)
+        self.assertIn("I1 = <b 0x01>\nI2 = <r 8>\nI3 = <c>\n", r.conf())
+        # Once the new per-field keys exist, the blob is ignored entirely.
+        r = self.router(dict(BASE, awg_initdata=blob, awg_i2_b64=b64("<r 9>")))
+        self.assertEqual(r.fn("gen_config").returncode, 0)
+        self.assertIn("I2 = <r 9>\n", r.conf())
+        self.assertNotIn("I1 =", r.conf())
+
+    def test_config_changed_flag(self):
+        r = self.router(BASE)
+        res = r.fn('gen_config >/dev/null; echo "$CONFIG_CHANGED"; gen_config >/dev/null; echo "$CONFIG_CHANGED"')
+        self.assertEqual(res.stdout.split(), ["1", "0"], res.stderr)
+
+
+def chain(st, table, name, fam="ipt"):
+    return st[fam][table].get(name)
+
+
+class TestTunnel(Base):
+    def started(self, settings=None, nvram=None, extra=None):
+        r = self.router(dict(BASE, **(settings or {})), nvram)
+        r.run("start", extra=extra)
+        return r
+
+    def test_start_builds_everything_and_stop_removes_it(self):
+        r = self.started({"awg_default_policy": "vpn_all"})
+        st = r.state()
+        self.assertIn("awg0", st["links"])
+        self.assertEqual(st["links"]["awg0"]["mtu"], 1280)
+        self.assertEqual(st["links"]["awg0"]["addrs"], ["10.8.1.2/32"])
+        self.assertTrue(st["links"]["awg0"]["up"])
+        self.assertEqual(st["daemon_env"]["LOG_LEVEL"], "error")
+        self.assertEqual(st["daemon_env"]["GOMEMLIMIT"], "200MiB")
+        self.assertIn("default dev awg0", st["routes"]["300"])
+        self.assertIn({"fwmark": "0x100/0x100", "lookup": "300", "prio": "98"}, st["rules"])
+        self.assertIn({"from": "10.8.1.2", "lookup": "300", "prio": "100"}, st["rules"])
+        self.assertIn("-i awg0 -j AWG_IN", st["ipt"]["filter"]["INPUT"])
+        self.assertIn("-j AWG_FWD", st["ipt"]["filter"]["FORWARD"])
+        self.assertIn("-i br+ -j AWG", st["ipt"]["mangle"]["PREROUTING"])
+        self.assertIn("-o awg0 -j AWG_NAT", st["ipt"]["nat"]["POSTROUTING"])
+        self.assertEqual(chain(st, "nat", "AWG_NAT"), ["-j MASQUERADE"])
+        self.assertIn("awg_watchdog", st["cron"])
+        self.assertEqual(r.read(os.path.join(r.p["SYS_ROOT"], "proc/sys/net/ipv4/conf/all/rp_filter")).strip(), "2")
+        s = r.status()
+        self.assertTrue(s["running"])
+        self.assertEqual(s["public_key"], "LOCALPUB=")
+        self.assertEqual(s["peers"][0]["endpoint"], "198.51.100.7:51820")
+        self.assertEqual(s["peers"][0]["transfer_tx"], "2.0 MiB")
+        self.assertIn("Tunnel verified", r.log())
+
+        r.run("stop")
+        st = r.state()
+        self.assertEqual(st["links"], {})
+        for fam in ("ipt", "ip6t"):
+            for table, chains in st[fam].items():
+                for name, rules in chains.items():
+                    self.assertFalse(name.startswith("AWG"), (fam, table, name))
+                    for rule in rules:
+                        self.assertNotIn("AWG", rule)
+                        self.assertNotIn("awg0", rule)
+        self.assertEqual(st["sets"], {})
+        self.assertEqual(st["rules"], [])
+        self.assertEqual(st["cron"], {})
+        self.assertEqual(r.read(os.path.join(r.p["SYS_ROOT"], "proc/sys/net/ipv4/conf/all/rp_filter")).strip(), "1")
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "wanted")))
+        self.assertFalse(r.status()["running"])
+
+    def test_policy_rule_order(self):
+        r = self.started({
+            "awg_default_policy": "vpn_all",
+            "awg_clients": "192.168.50.20,Phone,vpn_geo,AA:BB:CC:DD:EE:01;192.168.50.21,TV,direct,;"
+                           "192.168.50.22,PC,vpn_all,",
+            "awg_geoip_services": "telegram",
+        })
+        awg = chain(r.state(), "mangle", "AWG")
+        mark = "-j MARK --set-xmark 0x100/0x100"
+        # Exclusions first: router itself, every connected subnet except the
+        # tunnel's own (WAN-side, LAN, guest bridge), multicast, DHCP/NTP,
+        # the VPN server.
+        self.assertEqual(awg[:7], [
+            "-m addrtype --dst-type LOCAL -j RETURN",
+            "-d 10.0.0.0/24 -j RETURN",
+            "-d 192.168.50.0/24 -j RETURN",
+            "-d 192.168.101.0/24 -j RETURN",
+            "-d 224.0.0.0/4 -j RETURN",
+            "-p udp -m multiport --dports 67,68,123 -j RETURN",
+            "-d 198.51.100.7 -j RETURN",
+        ])
+        tail = [x for x in awg if "addrtype" not in x and not x.startswith("-d ") and "multiport" not in x]
+        self.assertEqual(tail, [
+            "-s 192.168.50.21 -j RETURN",
+            "-m mac --mac-source AA:BB:CC:DD:EE:01 -j AWG_GEO",
+            "-m mac --mac-source AA:BB:CC:DD:EE:01 -j RETURN",
+            "-s 192.168.50.22 " + mark,
+            "-s 192.168.50.22 -j RETURN",
+            mark,
+        ])
+        self.assertIn("-d 198.51.100.7 -j RETURN", awg)
+        geo = chain(r.state(), "mangle", "AWG_GEO")
+        self.assertEqual(geo, ["-m set --match-set awg_geo dst " + mark, "-m set --match-set awg_dns dst " + mark])
+
+    def test_filter_chain_order_and_dns(self):
+        r = self.started({"awg_default_policy": "vpn_all"})
+        fwd_rules = chain(r.state(), "filter", "AWG_FWD")
+        acc = fwd_rules.index("-o awg0 -j ACCEPT")
+        doh = [i for i, x in enumerate(fwd_rules) if "--dport 853" in x or "-d 1.1.1.1" in x]
+        self.assertTrue(doh and max(doh) < acc, fwd_rules)
+        self.assertEqual(fwd_rules[0], "-o awg0 -p udp --dport 443 -j REJECT")
+        self.assertIn("-i awg0 -j DROP", fwd_rules)
+        self.assertEqual(chain(r.state(), "filter", "AWG_IN"),
+                         ["-m state --state RELATED,ESTABLISHED -j ACCEPT", "-j DROP"])
+        self.assertEqual(chain(r.state(), "nat", "AWG_DNS"), [
+            "-p udp --dport 53 -j REDIRECT --to-ports 53", "-p tcp --dport 53 -j REDIRECT --to-ports 53"])
+
+    def test_direct_default_has_no_dns_enforcement(self):
+        r = self.started({"awg_default_policy": "direct"})
+        self.assertEqual(chain(r.state(), "nat", "AWG_DNS"), [])
+        self.assertFalse(any("853" in x for x in chain(r.state(), "filter", "AWG_FWD")))
+
+    def test_geoip_selection_is_honoured(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geoip_services="telegram"))
+        geoip = os.path.join(r.p["AWG_DIR"], "geo", "geoip")
+        os.makedirs(geoip)
+        r.write(os.path.join(geoip, "telegram.cidr"), "91.108.4.0/22\n149.154.160.0/20\n")
+        r.write(os.path.join(geoip, "discord.cidr"), "162.159.128.0/19\n")
+        r.set_settings(dict(BASE, awg_default_policy="vpn_geo", awg_geoip_services="telegram",
+                            awg_geo_custom_ips="8.8.8.8, 1.1.1.0/24,nonsense"))
+        r.run("start")
+        entries = r.state()["sets"]["awg_geo"]["entries"]
+        self.assertEqual(sorted(entries), sorted(["91.108.4.0/22", "149.154.160.0/20", "8.8.8.8", "1.1.1.0/24"]))
+        self.assertNotIn("awg_geo.tmp", r.state()["sets"])
+        self.assertEqual(r.status()["geo_cidrs"], 4)
+
+    def test_missing_geo_lists_downloaded_and_filtered(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geoip_services="telegram",
+                             awg_geosite_services="youtube,ru_inside"))
+        r.run("update_geo")
+        cidr = r.read(os.path.join(r.p["AWG_DIR"], "geo", "geoip", "telegram.cidr"))
+        self.assertEqual(cidr.split(), ["91.108.4.0/22", "91.108.8.0/22", "149.154.160.0/20"])
+        yt = r.read(os.path.join(r.p["AWG_DIR"], "geo", "services", "youtube.txt")).split()
+        self.assertIn("googlevideo.com", yt)
+        self.assertIn("ytimg.com", yt)
+        self.assertNotIn("bad", yt)
+        self.assertFalse(os.path.exists(os.path.join(r.p["AWG_DIR"], "geo", "geoip", "discord.cidr")))
+        downloads = [c for c in r.calls() if c.startswith("curl")]
+        self.assertEqual(len(downloads), 3)
+
+    def test_dnsmasq_conf_and_no_restart_when_unchanged(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geosite_services="youtube,ru_inside",
+                             awg_geo_custom_domains="my.example.org, YOUTUBE.com,bad_domain!"))
+        r.run("update_geo")
+        r.run("start")
+        conf = r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf")).splitlines()
+        lines = [x for x in conf if x.startswith("ipset=")]
+        domains = [d for x in lines for d in x.split("/")[1:-1]]
+        self.assertEqual(len(domains), len(set(domains)))
+        self.assertEqual(domains[0], "my.example.org")
+        self.assertIn("rutracker.org", domains)
+        self.assertTrue(all(x.endswith("/awg_dns") for x in lines))
+        self.assertTrue(all(len(x.split("/")) - 2 <= 20 for x in lines))
+        self.assertIn("conf-file=", r.read(r.p["DNSMASQ_INCLUDE"]))
+        self.assertEqual(r.status()["geo_domains"], len(domains))
+        r.reset_calls()
+        r.run("firewall_restart")
+        self.assertFalse([c for c in r.calls() if "restart_dnsmasq" in c], r.calls())
+        r.run("stop")
+        self.assertNotIn("conf-file=", r.read(r.p["DNSMASQ_INCLUDE"]))
+
+    def test_ipv6_guard(self):
+        r = self.started({"awg_default_policy": "vpn_geo",
+                          "awg_clients": "192.168.50.20,Phone,vpn_all,AA:BB:CC:DD:EE:01;"
+                                         "192.168.50.21,TV,direct,AA:BB:CC:DD:EE:02"},
+                         nvram={"ipv6_service": "dhcp6"})
+        st = r.state()
+        self.assertIn("-i br+ -j AWG6", st["ip6t"]["filter"]["FORWARD"])
+        rej = "-j REJECT --reject-with icmp6-adm-prohibited"
+        self.assertEqual(st["ip6t"]["filter"]["AWG6"], [
+            "-o br+ -j RETURN",
+            "-m mac --mac-source AA:BB:CC:DD:EE:02 -j RETURN",
+            "-m mac --mac-source AA:BB:CC:DD:EE:01 " + rej,
+            "-m set --match-set awg_dns6 dst " + rej,
+        ])
+        r.run("stop")
+        st = r.state()
+        self.assertNotIn("AWG6", st["ip6t"]["filter"])
+        self.assertEqual(st["sets"], {})
+
+    def test_status_json_survives_hostile_text(self):
+        r = self.started({"awg_clients": 'x,Back\\slash "q",vpn_all,'})
+        logf = os.path.join(r.p["RUN_DIR"], "amneziawg.log")
+        with open(logf, "a", encoding="utf-8") as f:
+            f.write('Nov 28 C:\\path "quoted"\ttab \x01 ctrl кириллица\n')
+        r.run("status")
+        s = r.status()
+        self.assertIn('C:\\path "quoted"', s["log"])
+        self.assertIn('Back\\slash "q"', s["clients"])
+
+    def test_service_event_token(self):
+        r = self.started()
+        r.run("service_event", "start", "awgstop_Ab12x")
+        op = r.status()["op"]
+        self.assertEqual(op, {"id": "Ab12x", "name": "stop", "state": "done", "msg": ""})
+        r.run("service_event", "start", "awgstart_q9", extra={"SIM_HS_AGE": "never", "SIM_PING_RC": "1"},
+              check=False)
+        op = r.status()["op"]
+        self.assertEqual((op["id"], op["state"]), ("q9", "error"))
+        self.assertFalse(r.status()["running"])  # manual start rolled back
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "wanted")))
+
+    def test_watchdog_keeps_healthy_tunnel(self):
+        r = self.started()
+        r.reset_calls()
+        # Fresh handshake: a failing ping alone must not restart the tunnel.
+        r.run("watchdog", extra={"SIM_PING_RC": "1"})
+        self.assertFalse([c for c in r.calls() if c.startswith("amneziawg-go")])
+
+    def test_watchdog_restarts_dead_tunnel(self):
+        r = self.started()
+        r.reset_calls()
+        r.run("watchdog", extra={"SIM_HS_AGE": "900", "SIM_PING_RC": "1"})
+        self.assertTrue([c for c in r.calls() if c.startswith("amneziawg-go")])
+        self.assertIn("WATCHDOG: no handshake", r.log())
+        self.assertIn("awg_watchdog", r.state()["cron"])
+
+    def test_watchdog_survives_apply(self):
+        # <= 1.6.0 deleted the watchdog cron on every firewall re-apply.
+        r = self.started()
+        r.run("service_event", "start", "awgsaveconf_t1")
+        r.run("firewall_restart")
+        self.assertIn("awg_watchdog", r.state()["cron"])
+
+    def test_saveconf_restarts_only_on_change(self):
+        r = self.started()
+        r.reset_calls()
+        r.run("service_event", "start", "awgsaveconf_t1")
+        self.assertFalse([c for c in r.calls() if c.startswith("amneziawg-go")])
+        r.set_settings(dict(BASE, awg_peer_endpoint="198.51.100.8:51820"))
+        r.run("service_event", "start", "awgsaveconf_t2")
+        self.assertTrue([c for c in r.calls() if c.startswith("amneziawg-go")])
+        self.assertIn("Endpoint = 198.51.100.8:51820", r.state()["conf"])
+        self.assertEqual(r.status()["op"]["state"], "done")
+
+    def test_daemon_failure_reported(self):
+        r = self.router(BASE)
+        res = r.run("start", extra={"SIM_DAEMON_FAIL": "1"}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("did not create awg0", r.log())
+        self.assertIn("out of memory", r.log())
+
+    def test_legacy_rules_removed_on_stop(self):
+        r = self.started()
+        st = r.state()
+        st["ipt"]["filter"]["INPUT"].append("-i awg0 -j ACCEPT")
+        st["ipt"]["filter"]["FORWARD"].append("-i awg0 -j ACCEPT")
+        st["ipt"]["mangle"]["FORWARD"].append("-o awg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")
+        st["ipt"]["nat"]["POSTROUTING"].append("-s 192.168.50.0/24 -o awg0 -j MASQUERADE")
+        st["rules"].append({"from": "192.168.50.9", "lookup": "main", "prio": "97"})
+        st["sets"]["awg_dst"] = {"type": "hash:net", "entries": []}
+        with open(os.path.join(r.sim, "state.json"), "w") as f:
+            json.dump(st, f)
+        r.run("stop")
+        st = r.state()
+        flat = json.dumps(st["ipt"])
+        self.assertNotIn("awg0", flat)
+        self.assertEqual(st["rules"], [])
+        self.assertEqual(st["sets"], {})
+
+
+class TestInstall(Base):
+    def test_install_page_hooks_idempotent_and_migrated(self):
+        r = self.router()
+        os.makedirs(r.p["ADDON_DIR"], exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "addon", "amneziawg_page.asp"), os.path.join(r.p["ADDON_DIR"], "amneziawg_page.asp"))
+        shutil.copy(SCRIPT, os.path.join(r.p["ADDON_DIR"], "amneziawg.sh"))
+        r.write("jffs/scripts/service-event", '#!/bin/sh\necho mine\necho "$2" | grep -q "^awg" && '
+                '/jffs/addons/amneziawg/amneziawg.sh "service_event" "$1" "$2"\n')
+        r.write("jffs/scripts/firewall-start", "#!/bin/sh\n/jffs/addons/amneziawg/amneziawg.sh firewall_restart  # AmneziaWG\n")
+        r.write("sys/tmp/menuTree.js", '{url: "Advanced_VPN_OpenVPN.asp", tabName: "OpenVPN"},\n'
+                                       '{url: "user9.asp", tabName: "OtherAddon"},\n'
+                                       '{url: "user2.asp", tabName: "AmneziaWG"},\n')
+        for _ in range(2):
+            r.run("install_page")
+        se = r.read(os.path.join(r.p["JFFS_SCRIPTS"], "service-event"))
+        self.assertIn("echo mine", se)
+        self.assertEqual(se.count("amneziawg.sh"), 1, se)
+        self.assertIn('awg*) /jffs/addons/amneziawg/amneziawg.sh service_event "$1" "$2" &', se)
+        for h in ("wan-event", "firewall-start", "services-start"):
+            self.assertEqual(r.read(os.path.join(r.p["JFFS_SCRIPTS"], h)).count("amneziawg.sh"), 1, h)
+        menu = r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js"))
+        self.assertIn("OtherAddon", menu)              # other addons' tabs survive
+        self.assertEqual(menu.count('tabName: "AmneziaWG"'), 1)
+        self.assertIn('{url: "user3.asp", tabName: "AmneziaWG"}', menu)
+        self.assertTrue(os.path.exists(os.path.join(r.p["WWW_DIR"], "user3.asp")))
+        r.run("uninstall")
+        self.assertNotIn("amneziawg.sh", r.read(os.path.join(r.p["JFFS_SCRIPTS"], "service-event")))
+        self.assertNotIn("AmneziaWG", r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js")))
+        self.assertFalse(os.path.exists(r.p["ADDON_DIR"]))
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, HERE)
+    unittest.main(verbosity=2)

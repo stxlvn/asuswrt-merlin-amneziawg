@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.ipk binary
+# fixtures keep their bytes (discord.lst has CRLF on purpose)
+tests/fixtures/** -text

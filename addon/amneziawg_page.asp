@@ -154,16 +154,77 @@
 <script>
 var custom_settings = <% get_custom_settings(); %>;
 var statusTimer = null;
-// Mirrors GEOSITE_SERVICES in amneziawg.sh -- kept as a static list (like
-// geoIpList below) instead of fetched from the router, so the suggestions
-// menu works before the first geo-list download too (the fetched
-// domain_categories.htm only exists after download_all_geo() has run once).
+var currentVersion = '';
+// Mirrors GEOSITE_SERVICES / GEOIP_SERVICES in amneziawg.sh -- static, so the
+// suggestions work before the first download too.
 var geoSiteList = ['anime','block','cloudflare','cloudfront','digitalocean','discord','geoblock','google_ai','google_meet','google_play','hdrezka','hetzner','hodca','meta','news','ovh','porn','roblox','ru_inside','ru_outside','telegram','tiktok','twitter','ua_inside','youtube'];
 var geoIpList = ['cloudflare','cloudfront','digitalocean','discord','google_meet','hetzner','meta','ovh','roblox','telegram','twitter'];
+
+// Plain text fields stored 1:1 in custom_settings (key == element id).
+var CONFIG_FIELDS = [
+    'awg_privatekey', 'awg_address', 'awg_listenport', 'awg_dns', 'awg_mtu',
+    'awg_peer_pubkey', 'awg_peer_psk', 'awg_peer_endpoint',
+    'awg_peer_allowedips', 'awg_peer_keepalive',
+    'awg_jc', 'awg_jmin', 'awg_jmax',
+    'awg_s1', 'awg_s2', 'awg_s3', 'awg_s4',
+    'awg_h1', 'awg_h2', 'awg_h3', 'awg_h4',
+    'awg_header_protection_key', 'awg_content_padding',
+    'awg_rekey_after', 'awg_rekey_timeout', 'awg_reject_after',
+    'awg_keepalive_timeout', 'awg_max_handshake_attempts',
+    'awg_random_trailers', 'awg_disable_cookies'
+];
+// .conf key (lowercase) -> element id, per section
+var CONF_IFACE_KEYS = {
+    privatekey: 'awg_privatekey', address: 'awg_address', listenport: 'awg_listenport',
+    dns: 'awg_dns', mtu: 'awg_mtu',
+    jc: 'awg_jc', jmin: 'awg_jmin', jmax: 'awg_jmax',
+    s1: 'awg_s1', s2: 'awg_s2', s3: 'awg_s3', s4: 'awg_s4',
+    h1: 'awg_h1', h2: 'awg_h2', h3: 'awg_h3', h4: 'awg_h4',
+    i1: 'awg_i1', i2: 'awg_i2', i3: 'awg_i3', i4: 'awg_i4', i5: 'awg_i5',
+    headerprotectionkey: 'awg_header_protection_key', contentpaddingaddition: 'awg_content_padding',
+    rekeyaftertime: 'awg_rekey_after', rekeytimeout: 'awg_rekey_timeout',
+    rejectaftertime: 'awg_reject_after', keepalivetimeout: 'awg_keepalive_timeout',
+    maxhandshakeattempts: 'awg_max_handshake_attempts',
+    randomtrailers: 'awg_random_trailers', disablecookies: 'awg_disable_cookies'
+};
+var CONF_PEER_KEYS = {
+    publickey: 'awg_peer_pubkey', presharedkey: 'awg_peer_psk', endpoint: 'awg_peer_endpoint',
+    allowedips: 'awg_peer_allowedips', persistentkeepalive: 'awg_peer_keepalive'
+};
+// Merlin drops everything after a space in some values: strip blanks here.
+var NO_SPACE_FIELDS = {awg_peer_allowedips: 1, awg_address: 1, awg_dns: 1};
+var WG_KEY_RE = /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=$/;
+
 function escHtml(s){
     return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+function setVal(id, val){
+    var el = document.getElementById(id);
+    if(el) el.value = val;
+}
+function getVal(id){
+    var el = document.getElementById(id);
+    return el ? el.value.trim() : '';
+}
+// UTF-8 safe base64 (btoa/atob alone throw on non-Latin1 text)
+function b64enc(s){ return btoa(unescape(encodeURIComponent(s))); }
+function b64dec(s){ return decodeURIComponent(escape(atob(s))); }
+function normBool(v){
+    v = String(v).trim().toLowerCase();
+    if(v === '1' || v === 'on' || v === 'true' || v === 'yes') return 'on';
+    if(v === '0' || v === 'off' || v === 'false' || v === 'no') return 'off';
+    return '';
+}
+function cmpVersion(a, b){
+    var x = String(a).split('.'), y = String(b).split('.');
+    for(var i = 0; i < Math.max(x.length, y.length); i++){
+        var d = (parseInt(x[i], 10) || 0) - (parseInt(y[i], 10) || 0);
+        if(d) return d > 0 ? 1 : -1;
+    }
+    return 0;
+}
 
+// ---- progress dialog ----
 function showProgressDialog(title, msg){
     document.getElementById('awgProgressTitle').textContent = title;
     document.getElementById('awgProgressMsg').textContent = msg || '';
@@ -185,6 +246,57 @@ function hideProgressDialog(){
     document.getElementById('awgProgressModal').style.display = 'none';
 }
 
+function fetchStatus(cb){
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
+    xhr.timeout = 4000;
+    xhr.onload = function(){
+        var s = null;
+        if(xhr.status === 200){ try { s = JSON.parse(xhr.responseText); } catch(e){} }
+        cb(s);
+    };
+    xhr.onerror = xhr.ontimeout = function(){ cb(null); };
+    xhr.send();
+}
+
+// Run a backend operation and wait for ITS completion: the service event
+// carries a token, the backend echoes it in status.op. Earlier versions
+// matched log text instead and stopped on lines left from the last run.
+function runOp(action, title, msg, maxSeconds, done){
+    var token = (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)).replace(/[^a-z0-9]/g, '');
+    if(statusTimer){ clearInterval(statusTimer); statusTimer = null; }
+    setButtonsDisabled(true);
+    showProgressDialog(title, msg);
+    document.form.action_script.value = 'start_' + action + '_' + token;
+    document.form.submit();
+    var started = Date.now();
+    var poll = setInterval(function(){
+        fetchStatus(function(s){
+            if(s && s.log) updateProgressDialog(null, s.log);
+            var finished = s && s.op && s.op.id === token && s.op.state !== 'running';
+            var timedOut = Date.now() - started > maxSeconds * 1000;
+            if(!finished && !timedOut) return;
+            clearInterval(poll);
+            hideProgressDialog();
+            setButtonsDisabled(false);
+            if(s) updateStatusUI(s);
+            if(!statusTimer) statusTimer = setInterval(refreshStatus, 5000);
+            var ok = finished && s.op.state === 'done';
+            if(timedOut && !finished) alert('Операция всё ещё выполняется на роутере. Обновите страницу чуть позже и проверьте журнал.');
+            else if(!ok) alert('Операция завершилась с ошибкой. Подробности в журнале ниже.');
+            if(done) done(ok, s);
+        });
+    }, 1500);
+}
+
+function setButtonsDisabled(dis){
+    var ids = ['btn_start', 'btn_stop', 'btn_restart', 'btn_apply', 'btn_geo_update'];
+    for(var i = 0; i < ids.length; i++){
+        var el = document.getElementById(ids[i]);
+        if(el) el.disabled = dis;
+    }
+}
+
 function initial(){
     show_menu();
     loadSettings();
@@ -198,224 +310,114 @@ function initial(){
 }
 
 function checkForUpdate(){
-    // Проверка GitHub напрямую из браузера (без бэкенда)
     var xhr = new XMLHttpRequest();
     xhr.open('GET', 'https://api.github.com/repos/stxlvn/asuswrt-merlin-amneziawg/releases/latest', true);
     xhr.timeout = 10000;
     xhr.onload = function(){
         if(xhr.status !== 200) return;
         try {
-            var data = JSON.parse(xhr.responseText);
-            var latest = (data.tag_name || '').replace(/^v/, '');
-            showVersionInfo('', latest, false);
+            var latest = (JSON.parse(xhr.responseText).tag_name || '').replace(/^v/, '');
+            showUpdateButton(latest);
         } catch(e){}
     };
     xhr.send();
 }
 
-function showVersionInfo(currentIgnored, latest, hasUpdateIgnored){
-    // Текущая версия из файла статуса
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-    xhr.timeout = 3000;
-    xhr.onload = function(){
-        try {
-            var s = JSON.parse(xhr.responseText);
-            var current = s.version || '';
-            var vi = document.getElementById('awg_version_info');
-            var ub = document.getElementById('awg_update_btn');
-            if(!vi) return;
-            if(current) vi.textContent = 'v' + current;
-            if(latest && current && latest !== current){
-                ub.style.display = 'inline';
-                ub.innerHTML = '<input type="button" class="button_gen" value="Обновить до v' + escHtml(latest) + '" onclick="doUpdate();" style="font-size:11px; padding:2px 10px;">';
-            }
-        } catch(e){}
-    };
-    xhr.send();
+function showUpdateButton(latest){
+    if(!currentVersion){ setTimeout(function(){ showUpdateButton(latest); }, 1000); return; }
+    var ub = document.getElementById('awg_update_btn');
+    if(!ub || !latest || cmpVersion(latest, currentVersion) <= 0) return;
+    ub.style.display = 'inline';
+    ub.innerHTML = '<input type="button" class="button_gen" value="Обновить до v' + escHtml(latest) +
+        '" onclick="doUpdate();" style="font-size:11px; padding:2px 10px;">';
 }
 
 function doUpdate(){
-    if(!confirm('Обновить AmneziaWG?\nVPN будет остановлен. После обновления нажмите Запустить.')) return;
-    var badge = document.getElementById('awg_badge');
-    badge.className = 'awg-status connecting';
-    badge.innerHTML = '&#9679; Обновление...';
-    if(statusTimer){ clearInterval(statusTimer); statusTimer = null; }
-
-    showProgressDialog('Обновление AmneziaWG', 'Останавливаем туннель и устанавливаем новую версию...');
-
-    document.form.action_script.value = "start_awgdoupdate";
-    document.form.submit();
-
-    // Ждём завершения обновления (VPN остановлен, установлена новая версия), затем перезагружаем страницу
-    var attempts = 0;
-    setTimeout(function(){
-        var poll = setInterval(function(){
-            attempts++;
-            var xhr = new XMLHttpRequest();
-            xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-            xhr.timeout = 3000;
-            xhr.onload = function(){
-                try {
-                    var s = JSON.parse(xhr.responseText);
-                    if(s.log) updateProgressDialog(null, s.log);
-                    // Обновление завершено, когда VPN остановлен (do_update его останавливает)
-                    if(!s.running || attempts >= 120){
-                        clearInterval(poll);
-                        hideProgressDialog();
-                        location.reload();
-                    }
-                } catch(e){
-                    if(attempts >= 120){ clearInterval(poll); hideProgressDialog(); location.reload(); }
-                }
-            };
-            xhr.onerror = function(){ if(attempts >= 120){ clearInterval(poll); hideProgressDialog(); location.reload(); } };
-            xhr.send();
-        }, 2000);
-    }, 5000);
+    if(!confirm('Обновить AmneziaWG?\nТуннель будет перезапущен, если он был запущен.')) return;
+    runOp('awgdoupdate', 'Обновление AmneziaWG', 'Скачиваем и устанавливаем новую версию...', 300,
+        function(ok){ if(ok) location.reload(); });
 }
 
 function loadSettings(){
-    var fields = [
-        'awg_privatekey', 'awg_address', 'awg_listenport', 'awg_dns',
-        'awg_peer_pubkey', 'awg_peer_psk', 'awg_peer_endpoint',
-        'awg_peer_allowedips', 'awg_peer_keepalive',
-        'awg_jc', 'awg_jmin', 'awg_jmax',
-        'awg_s1', 'awg_s2', 'awg_s3', 'awg_s4',
-        'awg_h1', 'awg_h2', 'awg_h3', 'awg_h4',
-        'awg_header_protection_key', 'awg_content_padding',
-        'awg_rekey_after', 'awg_rekey_timeout', 'awg_reject_after',
-        'awg_keepalive_timeout', 'awg_max_handshake_attempts'
-    ];
-    for(var i = 0; i < fields.length; i++){
-        var el = document.getElementById(fields[i]);
-        if(el && custom_settings[fields[i]] != undefined){
-            el.value = custom_settings[fields[i]];
-        }
+    for(var i = 0; i < CONFIG_FIELDS.length; i++){
+        var v = custom_settings[CONFIG_FIELDS[i]];
+        if(v !== undefined) setVal(CONFIG_FIELDS[i], CONFIG_FIELDS[i] === 'awg_random_trailers' || CONFIG_FIELDS[i] === 'awg_disable_cookies' ? normBool(v) : v);
     }
-    // Загрузка I1-I5 из base64
-    if(custom_settings.awg_initdata){
+    // I1-I5: one base64 key per field since 2.0.0, one blob before that
+    var haveNew = false;
+    for(var n = 1; n <= 5; n++){
+        var b = custom_settings['awg_i' + n + '_b64'];
+        if(b){ haveNew = true; try { setVal('awg_i' + n, b64dec(b)); } catch(e){} }
+    }
+    if(!haveNew && custom_settings.awg_initdata){
         try {
-            var initLines = atob(custom_settings.awg_initdata).split('\n');
-            for(var il = 0; il < initLines.length; il++){
-                var ip = initLines[il].split('=');
-                if(ip.length >= 2){
-                    var ik = ip[0].trim().toLowerCase();
-                    var ival = ip.slice(1).join('=').trim();
-                    if(ik === 'i1') setVal('awg_i1', ival);
-                    else if(ik === 'i2') setVal('awg_i2', ival);
-                    else if(ik === 'i3') setVal('awg_i3', ival);
-                    else if(ik === 'i4') setVal('awg_i4', ival);
-                    else if(ik === 'i5') setVal('awg_i5', ival);
-                }
+            var lines = b64dec(custom_settings.awg_initdata).split('\n');
+            for(var l = 0; l < lines.length; l++){
+                var m = lines[l].match(/^\s*I([1-5])\s*=\s*(.*?)\s*$/i);
+                if(m) setVal('awg_i' + m[1], m[2]);
             }
         } catch(e){}
     }
-    // Загрузка политики по умолчанию
-    var defPolicy = document.getElementById('default_policy');
-    defPolicy.value = custom_settings.awg_default_policy || 'direct';
-    // Загрузка списка устройств
+    document.getElementById('default_policy').value = custom_settings.awg_default_policy || 'direct';
+    document.getElementById('awg_autostart').checked = (custom_settings.awg_autostart !== '0');
     loadClients();
-    // Загрузка гео-настроек
     loadGeoSettings();
     updateGeoVisibility();
 }
 
+function validateForm(){
+    var pk = getVal('awg_privatekey'), pub = getVal('awg_peer_pubkey'), ep = getVal('awg_peer_endpoint');
+    if(!pk || !pub || !ep) return 'Обязательно: приватный ключ, публичный ключ пира и адрес сервера.';
+    if(!WG_KEY_RE.test(pk) || !WG_KEY_RE.test(pub)) return 'Неверный формат ключа: нужен ключ WireGuard из 44 символов base64.';
+    var psk = getVal('awg_peer_psk'), hpk = getVal('awg_header_protection_key');
+    if(psk && !WG_KEY_RE.test(psk)) return 'Неверный формат общего ключа (PSK).';
+    if(hpk && !WG_KEY_RE.test(hpk)) return 'Неверный формат ключа защиты заголовков.';
+    if(!/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):\d{1,5}$/.test(ep)) return 'Адрес сервера должен быть в виде host:port (например server.example.com:51820).';
+    var jmin = getVal('awg_jmin'), jmax = getVal('awg_jmax');
+    if(jmin && jmax && parseInt(jmin, 10) > parseInt(jmax, 10)) return 'Jmin не может быть больше Jmax.';
+    var mtu = getVal('awg_mtu');
+    if(mtu && !(/^\d+$/.test(mtu) && +mtu >= 576 && +mtu <= 9000)) return 'MTU должен быть числом от 576 до 9000.';
+    var rows = document.querySelectorAll('#awg_client_rows tr');
+    for(var i = 0; i < rows.length; i++){
+        var ip = rows[i].querySelector('.client_ip').value.trim();
+        var mac = rows[i].querySelector('.client_mac').value.trim();
+        if(ip && !/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(ip)) return 'Неверный IP устройства: ' + ip;
+        if(mac && !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mac)) return 'Неверный MAC устройства: ' + mac;
+        if(!ip && !mac) return 'У каждого устройства должен быть IP или MAC.';
+    }
+    return '';
+}
+
 function saveSettings(){
-    var fields = [
-        'awg_privatekey', 'awg_address', 'awg_listenport', 'awg_dns',
-        'awg_peer_pubkey', 'awg_peer_psk', 'awg_peer_endpoint',
-        'awg_peer_allowedips', 'awg_peer_keepalive',
-        'awg_jc', 'awg_jmin', 'awg_jmax',
-        'awg_s1', 'awg_s2', 'awg_s3', 'awg_s4',
-        'awg_h1', 'awg_h2', 'awg_h3', 'awg_h4',
-        'awg_header_protection_key', 'awg_content_padding',
-        'awg_rekey_after', 'awg_rekey_timeout', 'awg_reject_after',
-        'awg_keepalive_timeout', 'awg_max_handshake_attempts'
-    ];
-    for(var i = 0; i < fields.length; i++){
-        var el = document.getElementById(fields[i]);
-        if(el){
-            var v = el.value;
-            // Удаляем пробелы из значений через запятую (Merlin обрезает по пробелу)
-            if(fields[i] === 'awg_peer_allowedips' || fields[i] === 'awg_address' || fields[i] === 'awg_dns'){
-                v = v.replace(/\s+/g, '');
-            }
-            custom_settings[fields[i]] = v;
-        }
+    var err = validateForm();
+    if(err){ alert(err); return; }
+    for(var i = 0; i < CONFIG_FIELDS.length; i++){
+        var id = CONFIG_FIELDS[i], el = document.getElementById(id);
+        if(!el) continue;
+        var v = el.value.trim();
+        if(NO_SPACE_FIELDS[id]) v = v.replace(/\s+/g, '');
+        custom_settings[id] = v;
     }
-    // Сохранение политики по умолчанию и списка устройств
+    // I1-I5 contain <, > and spaces: base64, one key each (keeps every value
+    // under Merlin's per-value size limit), and retire the old blob.
+    for(var n = 1; n <= 5; n++){
+        var iv = getVal('awg_i' + n);
+        custom_settings['awg_i' + n + '_b64'] = iv ? b64enc(iv) : '';
+    }
+    custom_settings.awg_initdata = '';
     custom_settings.awg_default_policy = document.getElementById('default_policy').value;
+    custom_settings.awg_autostart = document.getElementById('awg_autostart').checked ? '1' : '0';
     custom_settings.awg_clients = serializeClients();
-
-    // Сохранение I1-I5 в base64 (содержат небезопасные для HTML символы)
-    var initData = '';
-    for(var ix = 1; ix <= 5; ix++){
-        var iv = document.getElementById('awg_i' + ix);
-        if(iv && iv.value) initData += 'I' + ix + ' = ' + iv.value + '\n';
-    }
-    custom_settings.awg_initdata = initData ? btoa(initData) : '';
-
-    // Сохранение гео-настроек
     custom_settings.awg_geosite_services = document.getElementById('awg_geosite_services').value;
     custom_settings.awg_geoip_services = document.getElementById('awg_geoip_services').value;
     custom_settings.awg_geo_custom_domains = document.getElementById('geo_custom_domains').value;
     custom_settings.awg_geo_custom_ips = document.getElementById('geo_custom_ips').value;
     custom_settings.awg_geo_autoupdate = document.getElementById('geo_autoupdate').checked ? '1' : '0';
 
-    // Базовая валидация
-    var pk = document.getElementById('awg_privatekey').value;
-    var pubk = document.getElementById('awg_peer_pubkey').value;
-    var ep = document.getElementById('awg_peer_endpoint').value;
-    if(!pk || !pubk || !ep){
-        alert('Обязательно: Приватный ключ, Публичный ключ пира и Адрес сервера.');
-        return;
-    }
-    if(pk.length !== 44 || pubk.length !== 44){
-        alert('Неверный формат ключа. Ключи должны быть длиной 44 символа (base64).');
-        return;
-    }
-    var hpk = document.getElementById('awg_header_protection_key').value;
-    if(hpk && hpk.length !== 44){
-        alert('Неверный формат ключа защиты заголовков. Ключи должны быть длиной 44 символа (base64).');
-        return;
-    }
-    if(ep.indexOf(':') === -1){
-        alert('Адрес сервера должен включать порт (например server:51820).');
-        return;
-    }
-
-    if(!confirm('Сохранить конфигурацию и перезапустить туннель?')) return;
-
+    if(!confirm('Сохранить настройки?\nЕсли туннель запущен и изменились ключи, адрес или параметры обфускации, он будет перезапущен.')) return;
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
-    document.form.action_script.value = "start_awgsaveconf";
-    document.form.submit();
-
-    showProgressDialog('Сохранение конфигурации', 'Сохраняем настройки и перезапускаем туннель...');
-
-    var attempts = 0;
-    var poll = setInterval(function(){
-        attempts++;
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-        xhr.timeout = 3000;
-        xhr.onload = function(){
-            try {
-                var s = JSON.parse(xhr.responseText);
-                if(s.log) updateProgressDialog(null, s.log);
-                var done = /Config saved/.test(s.log || '');
-                if(done || attempts >= 30){
-                    clearInterval(poll);
-                    hideProgressDialog();
-                    location.reload();
-                }
-            } catch(e){
-                if(attempts >= 30){ clearInterval(poll); hideProgressDialog(); location.reload(); }
-            }
-        };
-        xhr.onerror = function(){ if(attempts >= 30){ clearInterval(poll); hideProgressDialog(); location.reload(); } };
-        xhr.send();
-    }, 1000);
+    runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 120,
+        function(ok){ if(ok) location.reload(); });
 }
 
 // === Маршрутизация: по устройствам с индивидуальными политиками ===
@@ -499,64 +501,14 @@ function loadGeoSettings(){
     if(au) au.checked = (custom_settings.awg_geo_autoupdate === '1');
 }
 
-function getCheckedValues(prefix){
-    var checks = document.querySelectorAll('input[data-group="' + prefix + '"]:checked');
-    var vals = [];
-    for(var i = 0; i < checks.length; i++) vals.push(checks[i].value);
-    return vals.join(',');
-}
-
-function setCheckedValues(prefix, csv){
-    var vals = csv.split(',');
-    var checks = document.querySelectorAll('input[data-group="' + prefix + '"]');
-    for(var i = 0; i < checks.length; i++){
-        checks[i].checked = (vals.indexOf(checks[i].value) !== -1);
-    }
-}
-
 function updateGeoLists(){
     var btn = document.getElementById('btn_geo_update');
-    var isDownload = btn && btn.value === 'Скачать списки';
-    var msg = isDownload
-        ? 'Скачать все списки GeoIP и доменов?\nЭто может занять 1-2 минуты.'
-        : 'Принудительно перекачать все списки GeoIP и доменов?\nЭто может занять 1-2 минуты.';
-    if(!confirm(msg)) return;
-    var log = document.getElementById('awg_log');
-    if(log) log.textContent = 'Загрузка гео-списков... Подождите.';
-    showProgressDialog('Обновление гео-списков', 'Скачиваем списки GeoIP/GeoSite, это может занять 1-2 минуты...');
-    document.form.action_script.value = "start_awgupdategeo";
-    document.form.submit();
-    if(btn) btn.disabled = true;
-
-    // Poll for actual completion instead of a fixed timer: with retries for
-    // flaky CDN edges, a full download pass can now take well past a
-    // minute, and reloading the page mid-download looked like AmneziaWG
-    // had "reset" even though the backend was still running fine.
-    var attempts = 0;
-    var poll = setInterval(function(){
-        attempts++;
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-        xhr.timeout = 3000;
-        xhr.onload = function(){
-            try {
-                var s = JSON.parse(xhr.responseText);
-                if(s.log && log) log.textContent = s.log;
-                if(s.log) updateProgressDialog(null, s.log);
-                var done = /Geo databases updated/.test(s.log || '');
-                if(done || attempts >= 90){
-                    clearInterval(poll);
-                    hideProgressDialog();
-                    if(btn) btn.disabled = false;
-                    location.reload();
-                }
-            } catch(e){
-                if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); if(btn) btn.disabled = false; location.reload(); }
-            }
-        };
-        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); if(btn) btn.disabled = false; location.reload(); } };
-        xhr.send();
-    }, 2000);
+    var msg = (btn && btn.value === 'Скачать списки')
+        ? 'Скачать выбранные списки GeoIP и доменов?'
+        : 'Перекачать выбранные списки GeoIP и доменов?';
+    if(!confirm(msg + '\nСохраните настройки перед этим, если меняли выбор сервисов.')) return;
+    runOp('awgupdategeo', 'Обновление гео-списков', 'Скачиваем выбранные списки GeoIP/GeoSite...', 300,
+        function(){ location.reload(); });
 }
 
 function fetchDhcpClients(){
@@ -660,87 +612,19 @@ function addManualIPs(input){
 }
 
 function awgAction(action){
-    if(action === 'start_awgstart' && !confirm('Запустить туннель AmneziaWG?')) return;
-
-    document.form.action_script.value = action;
-    document.form.submit();
+    if(action === 'awgstart' && !confirm('Запустить туннель AmneziaWG?')) return;
     var badge = document.getElementById('awg_badge');
-    var isStop = action.indexOf('stop') !== -1;
-    var isRestart = action.indexOf('restart') !== -1;
-    var expect = !isStop;
-
-    // Останавливаем периодическое обновление статуса на время выполнения действия
-    if(statusTimer){ clearInterval(statusTimer); statusTimer = null; }
-    document.getElementById('btn_start').disabled = true;
-    document.getElementById('btn_stop').disabled = true;
-    document.getElementById('btn_restart').disabled = true;
-
-    // Промежуточный статус
+    var isStop = action === 'awgstop';
     badge.className = 'awg-status connecting';
     badge.innerHTML = isStop ? '&#9679; Остановка...' : '&#9679; Подключение...';
-
-    var dlgTitle = isStop ? 'Остановка AmneziaWG' : (isRestart ? 'Перезапуск AmneziaWG' : 'Запуск AmneziaWG');
-    var dlgMsg = isStop ? 'Останавливаем туннель...' : (isRestart ? 'Перезапускаем туннель...' : 'Поднимаем туннель...');
-    showProgressDialog(dlgTitle, dlgMsg);
-
-    function reenableButtons(){
-        document.getElementById('btn_start').disabled = false;
-        document.getElementById('btn_stop').disabled = false;
-        document.getElementById('btn_restart').disabled = false;
-    }
-
-    // Опрашиваем, пока статус не станет окончательным
-    var attempts = 0;
-    var poll = setInterval(function(){
-        attempts++;
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-        xhr.timeout = 3000;
-        xhr.onload = function(){
-            try {
-                var s = JSON.parse(xhr.responseText);
-                if(s.log) updateProgressDialog(null, s.log);
-                // Для запуска: ждём running === true и наличия публичного ключа (полная готовность)
-                // Для остановки: ждём running === false
-                var ready = (s.running === expect);
-                if(ready || attempts >= 90){
-                    clearInterval(poll);
-                    hideProgressDialog();
-                    updateStatusUI(s);
-                    statusTimer = setInterval(refreshStatus, 5000);
-                    reenableButtons();
-                }
-            } catch(e){
-                if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); refreshStatus(); reenableButtons(); }
-            }
-        };
-        xhr.onerror = function(){ if(attempts >= 90){ clearInterval(poll); hideProgressDialog(); refreshStatus(); reenableButtons(); } };
-        xhr.send();
-    }, 2000);
+    var titles = {awgstart: 'Запуск AmneziaWG', awgstop: 'Остановка AmneziaWG', awgrestart: 'Перезапуск AmneziaWG'};
+    var msgs = {awgstart: 'Поднимаем туннель и ждём рукопожатия с сервером...',
+                awgstop: 'Останавливаем туннель...', awgrestart: 'Перезапускаем туннель...'};
+    runOp(action, titles[action], msgs[action], 150);
 }
 
-function showLoading(){}
-function hideLoading(){}
-
 function refreshStatus(){
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
-    xhr.timeout = 3000;
-    xhr.onload = function(){
-        if(xhr.status === 200){
-            try {
-                var status = JSON.parse(xhr.responseText);
-                updateStatusUI(status);
-            } catch(e) {
-                setOfflineUI();
-            }
-        } else {
-            setOfflineUI();
-        }
-    };
-    xhr.onerror = function(){ setOfflineUI(); };
-    xhr.ontimeout = function(){ setOfflineUI(); };
-    xhr.send();
+    fetchStatus(function(s){ if(s) updateStatusUI(s); else setOfflineUI(); });
 }
 
 function updateStatusUI(s){
@@ -749,9 +633,22 @@ function updateStatusUI(s){
     var peers = document.getElementById('awg_peers');
     var logbox = document.getElementById('awg_log');
 
-    if(s.running){
+    if(s.version){
+        currentVersion = s.version;
+        document.getElementById('awg_version_info').textContent = 'v' + s.version;
+    }
+    var hsTs = s.peers && s.peers[0] ? s.peers[0].handshake_ts : 0;
+    var fresh = hsTs && (Date.now() / 1000 - hsTs) < 180;
+    if(s.running && fresh){
         badge.className = 'awg-status running';
         badge.innerHTML = '&#9679; Подключено';
+        document.getElementById('btn_start').style.display = 'none';
+        document.getElementById('btn_stop').style.display = '';
+        document.getElementById('btn_restart').style.display = '';
+    } else if(s.running){
+        // Interface is up but there is no recent handshake with the server
+        badge.className = 'awg-status connecting';
+        badge.innerHTML = '&#9679; Нет связи с сервером';
         document.getElementById('btn_start').style.display = 'none';
         document.getElementById('btn_stop').style.display = '';
         document.getElementById('btn_restart').style.display = '';
@@ -788,9 +685,10 @@ function updateStatusUI(s){
     var rulesEl = document.getElementById('awg_active_rules');
     if(s.running){
         var infoParts = [];
-        if(s.active_rules > 0) infoParts.push(s.active_rules + ' правил(о) маршрутизации');
-        if(s.ipset_count > 0) infoParts.push(s.ipset_count + ' IP-диапазонов');
-        if(s.geo_domains > 0) infoParts.push(s.geo_domains + ' правил доменов');
+        if(s.device_rules > 0) infoParts.push('устройств с правилами: ' + s.device_rules);
+        if(s.geo_cidrs > 0) infoParts.push('GeoIP-диапазонов: ' + s.geo_cidrs);
+        if(s.geo_domains > 0) infoParts.push('доменов: ' + s.geo_domains);
+        if(s.ipset_count > s.geo_cidrs) infoParts.push('IP из DNS: ' + (s.ipset_count - s.geo_cidrs));
         rulesEl.innerHTML = infoParts.join(' &middot; ') || 'нет активных правил';
         rulesEl.style.color = '#93E7FF';
     } else {
@@ -854,7 +752,6 @@ function copyLog(){
     }
 }
 
-var _initParams = {};
 
 function importConfig(){
     var fileInput = document.getElementById('awg_config_file');
@@ -878,82 +775,36 @@ function importConfig(){
 
 function parseConfig(text){
     if(!text) return;
+    // Clear everything an import can set: a 2.0 config must not inherit 3.0
+    // fields left over from an earlier import (mismatched handshake).
+    var k;
+    for(k in CONF_IFACE_KEYS) setVal(CONF_IFACE_KEYS[k], '');
+    for(k in CONF_PEER_KEYS) setVal(CONF_PEER_KEYS[k], '');
 
-    // Clear every field this function can set before parsing, otherwise a
-    // fresh import that omits a key (e.g. a plain AmneziaWG 2.0 config with
-    // no HeaderProtectionKey/3.0 timing fields) silently inherits stale
-    // values left over from a previous import instead of leaving them
-    // unset -- the client then sends a mismatched mix of old 3.0 fields and
-    // new 2.0 fields to the server, breaking the handshake.
-    var allFields = ['awg_privatekey', 'awg_address', 'awg_listenport', 'awg_dns',
-        'awg_jc', 'awg_jmin', 'awg_jmax', 'awg_s1', 'awg_s2', 'awg_s3', 'awg_s4',
-        'awg_h1', 'awg_h2', 'awg_h3', 'awg_h4', 'awg_i1', 'awg_i2', 'awg_i3', 'awg_i4', 'awg_i5',
-        'awg_header_protection_key', 'awg_content_padding', 'awg_rekey_after',
-        'awg_rekey_timeout', 'awg_reject_after', 'awg_keepalive_timeout', 'awg_max_handshake_attempts',
-        'awg_peer_pubkey', 'awg_peer_psk', 'awg_peer_endpoint', 'awg_peer_allowedips', 'awg_peer_keepalive'];
-    for(var f = 0; f < allFields.length; f++) setVal(allFields[f], '');
-
-    var lines = text.split('\n');
-    var section = '';
+    var lines = text.split(/\r?\n/);
+    var section = '', unknown = [];
     for(var i = 0; i < lines.length; i++){
         var line = lines[i].trim();
-        if(line === '[Interface]'){ section = 'iface'; continue; }
-        if(line === '[Peer]'){ section = 'peer'; continue; }
-        if(!line || line.charAt(0) === '#') continue;
-
-        var parts = line.split('=');
-        if(parts.length < 2) continue;
+        if(!line || line.charAt(0) === '#' || line.charAt(0) === ';') continue;
+        var sec = line.match(/^\[(\w+)\]$/);
+        if(sec){ section = sec[1].toLowerCase(); continue; }
+        var eq = line.indexOf('=');
+        if(eq < 1) continue;
         // Ported from advocdiaboly/asuswrt-merlin-amneziawg@fbf595e (Dmitry Fomin):
-        // lowercase the key so exports with different casing still parse.
-        var key = parts[0].trim().toLowerCase();
-        var val = parts.slice(1).join('=').trim();
-
-        if(section === 'iface'){
-            switch(key){
-                case 'privatekey': setVal('awg_privatekey', val); break;
-                case 'address':    setVal('awg_address', val); break;
-                case 'listenport': setVal('awg_listenport', val); break;
-                case 'dns':        setVal('awg_dns', val); break;
-                case 'jc':         setVal('awg_jc', val); break;
-                case 'jmin':       setVal('awg_jmin', val); break;
-                case 'jmax':       setVal('awg_jmax', val); break;
-                case 's1':         setVal('awg_s1', val); break;
-                case 's2':         setVal('awg_s2', val); break;
-                case 's3':         setVal('awg_s3', val); break;
-                case 's4':         setVal('awg_s4', val); break;
-                case 'h1':         setVal('awg_h1', val); break;
-                case 'h2':         setVal('awg_h2', val); break;
-                case 'h3':         setVal('awg_h3', val); break;
-                case 'h4':         setVal('awg_h4', val); break;
-                case 'i1': setVal('awg_i1', val); break;
-                case 'i2': setVal('awg_i2', val); break;
-                case 'i3': setVal('awg_i3', val); break;
-                case 'i4': setVal('awg_i4', val); break;
-                case 'i5': setVal('awg_i5', val); break;
-                case 'headerprotectionkey':    setVal('awg_header_protection_key', val); break;
-                case 'contentpaddingaddition': setVal('awg_content_padding', val); break;
-                case 'rekeyaftertime':         setVal('awg_rekey_after', val); break;
-                case 'rekeytimeout':           setVal('awg_rekey_timeout', val); break;
-                case 'rejectaftertime':        setVal('awg_reject_after', val); break;
-                case 'keepalivetimeout':       setVal('awg_keepalive_timeout', val); break;
-                case 'maxhandshakeattempts':   setVal('awg_max_handshake_attempts', val); break;
-            }
-        } else if(section === 'peer'){
-            switch(key){
-                case 'publickey':          setVal('awg_peer_pubkey', val); break;
-                case 'presharedkey':       setVal('awg_peer_psk', val); break;
-                case 'endpoint':           setVal('awg_peer_endpoint', val); break;
-                case 'allowedips':         setVal('awg_peer_allowedips', val); break;
-                case 'persistentkeepalive': setVal('awg_peer_keepalive', val); break;
-            }
+        // keys are case-insensitive.
+        var key = line.slice(0, eq).trim().toLowerCase();
+        var val = line.slice(eq + 1).trim();
+        var map = section === 'interface' ? CONF_IFACE_KEYS : (section === 'peer' ? CONF_PEER_KEYS : null);
+        if(!map) continue;
+        if(map[key]){
+            if(key === 'randomtrailers' || key === 'disablecookies') val = normBool(val);
+            setVal(map[key], val);
+        } else if(unknown.indexOf(key) === -1){
+            unknown.push(key);
         }
     }
-    alert('Конфиг импортирован. Проверьте поля и нажмите Применить.');
-}
-
-function setVal(id, val){
-    var el = document.getElementById(id);
-    if(el) el.value = val;
+    var note = unknown.length ? '\n\nНе используются роутером: ' + unknown.join(', ') : '';
+    alert('Конфиг импортирован. Проверьте поля и нажмите «Применить».' + note);
 }
 
 // === Списки с добавлением/удалением пунктов (GeoIP, GeoSite, свои домены/IP) ===
@@ -1134,14 +985,19 @@ function initTagList(fieldId, opts){
                     <td>
                         <span id="awg_badge" class="awg-status stopped">Остановлен</span>
                         &nbsp;&nbsp;
-                        <input type="button" id="btn_start" class="button_gen awg-btn" value="Запустить" onclick="awgAction('start_awgstart');">
-                        <input type="button" id="btn_stop" class="button_gen awg-btn" value="Остановить" style="display:none;" onclick="awgAction('start_awgstop');">
-                        <input type="button" id="btn_restart" class="button_gen awg-btn" value="Перезапустить" style="display:none;" onclick="awgAction('start_awgrestart');">
+                        <input type="button" id="btn_start" class="button_gen awg-btn" value="Запустить" onclick="awgAction('awgstart');">
+                        <input type="button" id="btn_stop" class="button_gen awg-btn" value="Остановить" style="display:none;" onclick="awgAction('awgstop');">
+                        <input type="button" id="btn_restart" class="button_gen awg-btn" value="Перезапустить" style="display:none;" onclick="awgAction('awgrestart');">
                     </td>
                 </tr>
                 <tr>
                     <th width="20%">Интерфейс</th>
                     <td><span id="awg_info">-</span></td>
+                </tr>
+                <tr>
+                    <th width="20%">Автозапуск</th>
+                    <td><label><input type="checkbox" id="awg_autostart" checked> Запускать туннель при загрузке роутера</label>
+                        <span style="color:#888; font-size:11px;">(сохраняется кнопкой «Применить»)</span></td>
                 </tr>
                 </table>
 
@@ -1184,7 +1040,12 @@ function initTagList(fieldId, opts){
                 </tr>
                 <tr>
                     <th>DNS</th>
-                    <td><input type="text" class="input_20_table" id="awg_dns" maxlength="64" placeholder="1.1.1.1"></td>
+                    <td><input type="text" class="input_20_table" id="awg_dns" maxlength="64" placeholder="1.1.1.1">
+                        <div style="color:#888; font-size:11px; margin-top:3px;">Только для справки: устройства в сети получают DNS роутера (dnsmasq).</div></td>
+                </tr>
+                <tr>
+                    <th>MTU</th>
+                    <td><input type="text" class="input_6_table" id="awg_mtu" maxlength="4" placeholder="1280"> <span style="color:#888; font-size:11px;">по умолчанию 1280</span></td>
                 </tr>
                 </table>
 
@@ -1217,7 +1078,7 @@ function initTagList(fieldId, opts){
                 <thead><tr><td colspan="2">Обфускация AmneziaWG</td></tr></thead>
                 <tr>
                     <th width="35%">Jc (кол-во мусорных пакетов)</th>
-                    <td><input type="text" class="input_6_table" id="awg_jc" maxlength="3" placeholder="4"> (0-128)</td>
+                    <td><input type="text" class="input_6_table" id="awg_jc" maxlength="5" placeholder="4"> (0-128)</td>
                 </tr>
                 <tr>
                     <th>Jmin (мин. размер мусора)</th>
@@ -1229,19 +1090,19 @@ function initTagList(fieldId, opts){
                 </tr>
                 <tr>
                     <th>S1 (паддинг инициализации)</th>
-                    <td><input type="text" class="input_6_table" id="awg_s1" maxlength="3" placeholder="20"> байт</td>
+                    <td><input type="text" class="input_6_table" id="awg_s1" maxlength="5" placeholder="20"> байт</td>
                 </tr>
                 <tr>
                     <th>S2 (паддинг ответа)</th>
-                    <td><input type="text" class="input_6_table" id="awg_s2" maxlength="3" placeholder="30"> байт</td>
+                    <td><input type="text" class="input_6_table" id="awg_s2" maxlength="5" placeholder="30"> байт</td>
                 </tr>
                 <tr>
                     <th>S3</th>
-                    <td><input type="text" class="input_6_table" id="awg_s3" maxlength="3" placeholder="0"> байт</td>
+                    <td><input type="text" class="input_6_table" id="awg_s3" maxlength="5" placeholder="0"> байт</td>
                 </tr>
                 <tr>
                     <th>S4</th>
-                    <td><input type="text" class="input_6_table" id="awg_s4" maxlength="3" placeholder="0"> байт</td>
+                    <td><input type="text" class="input_6_table" id="awg_s4" maxlength="5" placeholder="0"> байт</td>
                 </tr>
                 <tr>
                     <th>H1 (заголовок инициализации)</th>
@@ -1283,7 +1144,7 @@ function initTagList(fieldId, opts){
 
                 <!-- ==================== AMNEZIAWG 3.0 ==================== -->
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
-                <thead><tr><td colspan="2">AmneziaWG 3.0 (защита заголовков) <span style="font-weight:normal; font-size:11px; color:#888;">опционально, оставьте пустым для серверов только с 2.0</span></td></tr></thead>
+                <thead><tr><td colspan="2">AmneziaWG 3.0 / 3.1 <span style="font-weight:normal; font-size:11px; color:#888;">опционально, оставьте пустым для серверов только с 2.0</span></td></tr></thead>
                 <tr>
                     <th width="35%">Ключ защиты заголовков</th>
                     <td><input type="password" class="input_32_table" id="awg_header_protection_key" maxlength="64" autocomplete="off" placeholder="Заполняется автоматически при импорте конфига"></td>
@@ -1311,6 +1172,19 @@ function initTagList(fieldId, opts){
                 <tr>
                     <th>Макс. попыток рукопожатия</th>
                     <td><input type="text" class="input_25_table" id="awg_max_handshake_attempts" maxlength="16" placeholder="16-21"></td>
+                </tr>
+                <tr>
+                    <th>Random trailers (3.1)</th>
+                    <td><select id="awg_random_trailers" class="input_option">
+                            <option value="">не задано</option><option value="on">включено</option><option value="off">выключено</option>
+                        </select>
+                        <span style="color:#888; font-size:11px;">должно совпадать с сервером</span></td>
+                </tr>
+                <tr>
+                    <th>Disable cookies (3.1)</th>
+                    <td><select id="awg_disable_cookies" class="input_option">
+                            <option value="">не задано</option><option value="on">включено</option><option value="off">выключено</option>
+                        </select></td>
                 </tr>
                 </table>
 
@@ -1409,7 +1283,7 @@ function initTagList(fieldId, opts){
 
                 <!-- Apply -->
                 <div style="margin-top:12px; text-align:center;">
-                    <input type="button" class="button_gen" value="Применить" onclick="saveSettings();">
+                    <input type="button" class="button_gen" id="btn_apply" value="Применить" onclick="saveSettings();">
                 </div>
 
                 <!-- ==================== LOG ==================== -->
