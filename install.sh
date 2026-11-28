@@ -89,8 +89,16 @@ sha256_of(){
 
 # --------------------------------------------------------------- checks
 
+# Merlin's BusyBox has no `id` applet; the kernel's view of our uid is
+# always in /proc (the fake root in tests can provide its own).
+is_root(){
+    _st="$R/proc/self/status"
+    [ -f "$_st" ] || _st=/proc/self/status
+    [ "$(awk '/^Uid:/ { print $2; exit }' "$_st" 2>/dev/null)" = 0 ]
+}
+
 preflight(){
-    [ "$(id -u)" = 0 ] || die "run this as the router's admin user (root)"
+    is_root || die "run this as the router's admin user (root)"
     if [ ! -f "$R/usr/sbin/helper.sh" ] || ! nvram get rc_support 2>/dev/null | grep -q am_addons; then
         die "this is not Asuswrt-Merlin with addon support (384.15 or newer is required)"
     fi
@@ -184,7 +192,7 @@ find_release(){
 # --------------------------------------------------------------- actions
 
 do_uninstall(){
-    [ "$(id -u)" = 0 ] || die "run this as root"
+    is_root || die "run this as root"
     if [ -x "$ADDON" ]; then
         say "Stopping and removing the addon..."
         "$ADDON" uninstall $PURGE </dev/null

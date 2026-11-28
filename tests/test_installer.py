@@ -30,11 +30,11 @@ def url_key(url):
 
 
 class Box:
-    def __init__(self, arch="aarch64-3.10", installed=None, running=False, jffs="1"):
+    def __init__(self, arch="aarch64-3.10", installed=None, running=False, jffs="1", uid=0):
         self.t = tempfile.mkdtemp(prefix="awginst-")
         self.r = fwd(self.t)
         self.fix = os.path.join(self.t, "fixtures")
-        for d in ("opt/bin", "usr/sbin", "tmp", "jffs/addons/amneziawg", "fixtures"):
+        for d in ("opt/bin", "usr/sbin", "tmp", "jffs/addons/amneziawg", "fixtures", "proc/self"):
             os.makedirs(os.path.join(self.t, d), exist_ok=True)
         open(os.path.join(self.t, "usr/sbin/helper.sh"), "w").close()
         self.log = os.path.join(self.t, "calls.log")
@@ -43,7 +43,9 @@ class Box:
             self._addon(installed)
         if running:
             self._write("running", "1")
-        self.stub("id", "echo 0")
+        # Merlin's BusyBox has no `id`: the installer must not need it
+        self.stub("id", 'echo "id $*" >> "$R/calls.log"; echo "sh: id: not found" >&2; exit 127')
+        self._write("proc/self/status", "Name:\tsh\nUid:\t%d\t%d\t%d\t%d\n" % (uid, uid, uid, uid))
         self.stub("nvram", '''
             echo "nvram $*" >> "$R/calls.log"
             case "$1:$2" in
@@ -245,6 +247,19 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("nvram set jffs2_scripts=1", b.calls())
         self.assertIn("nvram commit", b.calls())
+
+    def test_root_check_without_id(self):
+        b = self.box(uid=1000)
+        b.release("2.0.0")
+        r = b.run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("root", r.stderr)
+        self.assertFalse([c for c in b.calls() if c.startswith("id")])
+        b = self.box(uid=0)
+        b.release("2.0.0")
+        r = b.run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([c for c in b.calls() if c.startswith("id")])
 
     def test_uninstall(self):
         b = self.box(installed="1.7.0")
