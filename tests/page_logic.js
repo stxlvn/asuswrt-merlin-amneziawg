@@ -40,7 +40,7 @@ function makeEnv(settings) {
         location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, updateDohStatus, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -135,6 +135,50 @@ function makeEnv(settings) {
     assert.strictEqual(ctx.reloads, 0);
     assert.match(ctx.alerts[0], /ошибкой/);
     assert.strictEqual(api.lastLogLine('Nov  2 01:02:03 a\nNov 28 20:51:02 ERROR: x\n'), 'ERROR: x');
+}
+
+// --- DoH: defaults for a fresh install, presets, save, validation, status
+{
+    const key = Buffer.alloc(32, 7).toString('base64');
+    let {api, ctx, el} = makeEnv({});
+    api.loadSettings();
+    assert.strictEqual(el('awg_doh').checked, false);
+    assert.strictEqual(el('awg_doh_url').value, 'https://cloudflare-dns.com/dns-query');
+    assert.strictEqual(el('awg_doh_url2').value, 'https://dns.google/dns-query');
+    assert.strictEqual(el('doh_preset1').value, 'https://cloudflare-dns.com/dns-query');
+    el('doh_preset2').value = 'none';
+    api.dohPresetChanged(2);
+    assert.strictEqual(el('awg_doh_url2').value, '');
+    el('awg_privatekey').value = key; el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    el('awg_doh').checked = true;
+    el('awg_doh_url').value = 'http://plain.example/dns-query';
+    api.saveSettings();
+    assert.match(ctx.alerts.pop(), /https:\/\//);
+    el('awg_doh_url').value = ' https://dns.example.com:8443/dns-query ';
+    el('awg_doh_bootstrap').value = '9.9.9.9, 1.1.1';
+    api.saveSettings();
+    assert.match(ctx.alerts.pop(), /Bootstrap/);
+    el('awg_doh_bootstrap').value = '9.9.9.9, 1.1.1.1';
+    api.saveSettings();
+    assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
+    const saved = JSON.parse(el('amng_custom').value);
+    assert.strictEqual(saved.awg_doh, '1');
+    assert.strictEqual(saved.awg_doh_url, 'https://dns.example.com:8443/dns-query');
+    assert.strictEqual(saved.awg_doh_url2, '');
+    assert.strictEqual(saved.awg_doh_bootstrap, '9.9.9.9,1.1.1.1');
+    // reloaded: a saved empty secondary stays empty, a custom URL shows "custom"
+    ({api, el} = makeEnv(saved));
+    api.loadSettings();
+    assert.strictEqual(el('awg_doh_url2').value, '');
+    assert.strictEqual(el('doh_preset2').value, 'none');
+    assert.strictEqual(el('doh_preset1').value, 'custom');
+    api.updateDohStatus({doh_state: 'active', doh_urls: 'https://dns.example.com:8443/dns-query ', dot_enabled: true});
+    assert.match(el('doh_state').textContent, /^Работает: https:\/\/dns\.example\.com/);
+    assert.strictEqual(el('doh_dot_warn').style.display, '');
+    api.updateDohStatus({doh_state: 'fallback', dot_enabled: false});
+    assert.match(el('doh_state').textContent, /обычный DNS/);
+    assert.strictEqual(el('doh_dot_warn').style.display, 'none');
 }
 
 // --- load: legacy blob fills I fields; new keys win over it

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +26,7 @@ WIN = os.name == "nt"
 
 STUBS = ["iptables", "ip6tables", "ipset", "ip", "nvram", "cru", "logger", "service", "pidof",
          "killall", "lsmod", "rmmod", "modprobe", "mknod", "mount", "umount", "ping", "nslookup",
-         "curl", "conntrack", "sleep"]
+         "curl", "conntrack", "sleep", "netstat", "opkg"]
 
 KEY_A = base64.b64encode(bytes(range(32))).decode()
 KEY_B = base64.b64encode(bytes(range(1, 33))).decode()
@@ -66,6 +67,7 @@ class Router:
             "HELPER_SH": j("usr", "sbin", "helper.sh"),
             "MENU_TREE": j("www", "require", "modules", "menuTree.js"),
             "SYS_ROOT": j("sys"),
+            "OPT_DIR": j("opt"),
             "GEO_BASE_URL": "https://raw.githubusercontent.com/itdoginfo/allow-domains/main",
             "VERIFY_TIMEOUT": "3",
         }
@@ -122,6 +124,9 @@ class Router:
         e["SIM_PY"] = fwd(os.path.join(HERE, "sim.py"))
         e["SIM_PYTHON"] = fwd(sys.executable)
         e["SIM_FIXTURES"] = fwd(os.path.join(HERE, "fixtures"))
+        e["SIM_BINDIR"] = fwd(self.bindir)
+        e["SIM_SCRIPT"] = fwd(SCRIPT)
+        e["SIM_SHELL"] = json.dumps(SHELL)
         for k, v in self.nvram.items():
             e["SIM_NVRAM_" + k] = v
         e.update(extra or {})
@@ -593,7 +598,7 @@ class TestInstall(Base):
         self.assertIn("echo mine", se)
         self.assertEqual(se.count("amneziawg.sh"), 1, se)
         self.assertIn('awg*) /jffs/addons/amneziawg/amneziawg.sh service_event "$1" "$2" &', se)
-        for h in ("wan-event", "firewall-start", "services-start"):
+        for h in ("wan-event", "firewall-start", "services-start", "dnsmasq.postconf"):
             self.assertEqual(r.read(os.path.join(r.p["JFFS_SCRIPTS"], h)).count("amneziawg.sh"), 1, h)
         # What the web server serves is the content bind-mounted LAST, not the
         # current /tmp/menuTree.js (2.0.0 edited it after mounting: tab missing
@@ -609,6 +614,169 @@ class TestInstall(Base):
         self.assertNotIn("AmneziaWG", r.read(os.path.join(r.p["SYS_ROOT"], "tmp", "menuTree.js")))
         self.assertNotIn("AmneziaWG", r.read(served))
         self.assertFalse(os.path.exists(r.p["ADDON_DIR"]))
+
+
+DOH = dict(BASE, awg_doh="1", awg_doh_url="https://cloudflare-dns.com/dns-query",
+           awg_doh_url2="https://dns.google/dns-query")
+# What the firmware writes into dnsmasq.conf besides our part: an upstream by
+# address (from dnsmasq.conf.add) and a domain-specific one.
+REGEN = {"SIM_DNSMASQ_REGEN": "1", "SIM_DNSMASQ_EXTRA": "server=8.8.4.4\nserver=/corp.lan/192.168.1.5\n"}
+
+
+class TestDoH(Base):
+    def doh_router(self, settings=None, nvram=None):
+        r = self.router(DOH if settings is None else settings, nvram)
+        r.fn("hooks_install")
+        return r
+
+    def active_conf(self, r):
+        return r.read(r.p["DNSMASQ_ACTIVE_CONF"])
+
+    def wait_proxies(self, r, ports):
+        for _ in range(200):
+            st = r.state() or {}
+            if sorted(st.get("doh", {})) == sorted(ports):
+                return st["doh"]
+            time.sleep(0.05)
+        self.fail("proxies %s not running: %s\n%s" % (ports, (r.state() or {}).get("doh"), r.log()))
+
+    def save(self, r, tok="t1", extra=None):
+        return r.run("service_event", "start", "awgsaveconf_" + tok, extra=dict(REGEN, **(extra or {})))
+
+    def test_enable_installs_and_switches_dnsmasq_and_dot_is_ignored(self):
+        r = self.doh_router(nvram={"dnspriv_enable": "1"})
+        self.save(r)
+        self.assertTrue(os.path.exists(os.path.join(r.bindir, "https-dns-proxy")), r.log())
+        doh = self.wait_proxies(r, ["5153", "5154"])
+        self.assertEqual(doh["5153"]["url"], "https://cloudflare-dns.com/dns-query")
+        self.assertEqual(doh["5154"]["url"], "https://dns.google/dns-query")
+        self.assertEqual(doh["5153"]["bootstrap"], "1.1.1.1,8.8.8.8,9.9.9.9")
+        servers = r.p["RUN_DIR"] + "/doh.servers"
+        self.assertEqual(r.read(servers), "server=127.0.0.1#5153\nserver=127.0.0.1#5154\n")
+        conf = self.active_conf(r)
+        self.assertIn("servers-file=" + servers + "\n", conf)
+        self.assertNotIn("/tmp/resolv.dnsmasq", conf)        # ISP servers and DoT's 127.0.1.1 live there
+        self.assertNotIn("server=8.8.4.4", conf)             # would get queries past DoH
+        self.assertIn("server=/corp.lan/192.168.1.5", conf)  # domain-specific upstreams stay
+        self.assertEqual(conf.count("no-resolv"), 1)
+        s = r.status()
+        self.assertEqual((s["doh_state"], s["dot_enabled"], s["op"]["state"]), ("active", True, "done"))
+        self.assertIn("awg_doh", r.state()["cron"])
+        self.assertIn("DNS-over-TLS is on too", r.log())
+        # the reachability check never asks dnsmasq for the resolver's address
+        probes = [c for c in r.calls() if c.startswith("curl") and "dns=" in c]
+        self.assertTrue(probes and all("--resolve cloudflare-dns.com:443:104.16.248.249" in c
+                                       or "--resolve dns.google:443:104.16.248.249" in c for c in probes), probes)
+        if not WIN:   # Git for Windows cannot clear the x bit
+            self.assertFalse(os.access(os.path.join(r.p["OPT_DIR"], "etc", "init.d", "S09https-dns-proxy"), os.X_OK))
+
+    def test_firmware_regeneration_keeps_doh(self):
+        r = self.doh_router()
+        self.save(r)
+        self.wait_proxies(r, ["5153", "5154"])
+        # e.g. DoT switched on in the GUI: the firmware rebuilds dnsmasq.conf
+        subprocess.run(SHELL + ["-c", "service restart_dnsmasq"], env=r.env(REGEN), check=True)
+        self.assertIn("servers-file=" + r.p["RUN_DIR"] + "/doh.servers", self.active_conf(r))
+
+    def test_unchanged_save_leaves_proxies_alone(self):
+        r = self.doh_router()
+        self.save(r)
+        self.wait_proxies(r, ["5153", "5154"])
+        kills = r.state().get("doh_kills", 0)
+        self.save(r, "t2")
+        self.assertEqual(r.state().get("doh_kills", 0), kills)
+        self.assertEqual(r.status()["doh_state"], "active")
+
+    def test_waits_for_clock_then_check_switches(self):
+        r = self.doh_router()
+        self.save(r, extra={"SIM_NVRAM_ntp_ready": "0"})
+        self.wait_proxies(r, ["5153", "5154"])
+        self.assertEqual(r.status()["doh_state"], "time")
+        self.assertNotIn("doh.servers", self.active_conf(r) if os.path.exists(r.p["DNSMASQ_ACTIVE_CONF"]) else "")
+        r.run("doh_check", extra=REGEN)
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        self.assertIn("doh.servers", self.active_conf(r))
+
+    def test_unreachable_resolvers_fall_back_and_recover(self):
+        r = self.doh_router()
+        self.save(r)
+        self.wait_proxies(r, ["5153", "5154"])
+        r.run("doh_check", extra=dict(REGEN, SIM_DOH_FAIL="1"))
+        self.assertEqual(r.status()["doh_state"], "active")   # one miss is not enough
+        r.run("doh_check", extra=dict(REGEN, SIM_DOH_FAIL="1"))
+        self.assertEqual(r.status()["doh_state"], "fallback")
+        conf = self.active_conf(r)
+        self.assertIn("servers-file=/tmp/resolv.dnsmasq", conf)
+        self.assertIn("server=8.8.4.4", conf)
+        r.run("doh_check", extra=REGEN)
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        self.assertIn("doh.servers", self.active_conf(r))
+
+    def test_one_dead_resolver_is_enough(self):
+        r = self.doh_router()
+        self.save(r, extra={"SIM_DOH_FAIL_HOSTS": "cloudflare-dns.com"})
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+
+    def test_no_answers_after_switch_reverts(self):
+        r = self.doh_router()
+        self.save(r, extra={"SIM_NSLOOKUP_FAIL": "1"})
+        self.assertEqual(r.status()["doh_state"], "fallback")
+        self.assertIn("servers-file=/tmp/resolv.dnsmasq", self.active_conf(r))
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
+
+    def test_postconf_hook_missing_reverts(self):
+        r = self.doh_router()
+        os.remove(os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf"))
+        self.save(r)
+        self.assertEqual(r.status()["doh_state"], "error")
+        self.assertIn("did not take the DoH servers", r.log())
+
+    def test_install_failure_keeps_normal_dns(self):
+        r = self.doh_router()
+        self.save(r, extra={"SIM_OPKG_FAIL": "1"})
+        self.assertEqual(r.status()["doh_state"], "error")
+        self.assertIn("cannot install https-dns-proxy", r.log())
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
+
+    def test_single_resolver_and_bad_url(self):
+        r = self.doh_router(dict(DOH, awg_doh_url2="", awg_doh_url="http://plain.example/dns-query",
+                                 awg_doh_bootstrap="9.9.9.9, bad"))
+        self.save(r)
+        doh = self.wait_proxies(r, ["5153"])
+        self.assertEqual(doh["5153"]["url"], "https://cloudflare-dns.com/dns-query")   # default replaces the bad one
+        self.assertEqual(doh["5153"]["bootstrap"], "9.9.9.9")
+        self.assertIn("bad resolver URL skipped", r.log())
+
+    def test_disable_and_uninstall_restore_dns(self):
+        r = self.doh_router()
+        self.save(r)
+        self.wait_proxies(r, ["5153", "5154"])
+        r.set_settings(dict(DOH, awg_doh="0"))
+        self.save(r, "t2")
+        self.assertEqual(r.status()["doh_state"], "off")
+        self.assertIn("servers-file=/tmp/resolv.dnsmasq", self.active_conf(r))
+        self.assertEqual(r.state()["doh"], {})
+        self.assertNotIn("awg_doh", r.state()["cron"])
+        r.set_settings(DOH)
+        self.save(r, "t3")
+        self.wait_proxies(r, ["5153", "5154"])
+        r.run("uninstall", extra=REGEN)
+        self.assertIn("servers-file=/tmp/resolv.dnsmasq", self.active_conf(r))
+        self.assertNotIn("amneziawg.sh", r.read(os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf")))
+        self.assertEqual(r.state()["doh"], {})
+
+    def test_postconf_edits_only_while_active(self):
+        r = self.router()
+        conf = os.path.join(r.t, "dnsmasq.conf")
+        text = "resolv-file=/tmp/resolv.conf\nserver=1.1.1.1\nserver=2001:db8::1\nserver=/x.lan/10.0.0.1\naddress=/a/1.2.3.4\n"
+        r.write("dnsmasq.conf", text)
+        r.run("dnsmasq_postconf", fwd(conf))
+        self.assertEqual(r.read(conf), text)
+        r.write("tmp/amneziawg/doh.active", "")
+        r.write("tmp/amneziawg/doh.servers", "server=127.0.0.1#5153\n")
+        r.run("dnsmasq_postconf", fwd(conf))
+        self.assertEqual(r.read(conf), "server=/x.lan/10.0.0.1\naddress=/a/1.2.3.4\nno-resolv\nservers-file=%s\n"
+                         % (r.p["RUN_DIR"] + "/doh.servers"))
 
 
 if __name__ == "__main__":

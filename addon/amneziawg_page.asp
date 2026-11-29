@@ -125,8 +125,24 @@ var CONFIG_FIELDS = [
     'awg_header_protection_key', 'awg_content_padding',
     'awg_rekey_after', 'awg_rekey_timeout', 'awg_reject_after',
     'awg_keepalive_timeout', 'awg_max_handshake_attempts',
-    'awg_random_trailers', 'awg_disable_cookies'
+    'awg_random_trailers', 'awg_disable_cookies',
+    'awg_doh_url', 'awg_doh_url2', 'awg_doh_bootstrap'
 ];
+var DOH_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(:\d{1,5})?(\/\S*)?$/;
+var DOH_DEFAULT_URL = 'https://cloudflare-dns.com/dns-query';
+var DOH_DEFAULT_URL2 = 'https://dns.google/dns-query';
+// the preset <option> values of doh_preset1/2
+var DOH_PRESET_URLS = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/dns-query',
+    'https://dns.quad9.net/dns-query', 'https://dns.adguard-dns.com/dns-query',
+    'https://unfiltered.adguard-dns.com/dns-query'];
+var DOH_STATES = {
+    install: 'Устанавливается https-dns-proxy...',
+    time: 'Ждём синхронизации времени роутера (NTP), до этого работает обычный DNS',
+    starting: 'Запускается...',
+    active: 'Работает',
+    fallback: 'DoH-серверы не отвечают: временно обычный DNS провайдера, повтор каждые 2 минуты',
+    error: 'Ошибка, используется обычный DNS. Подробности в журнале ниже'
+};
 // .conf key (lowercase) -> element id, per section
 var CONF_IFACE_KEYS = {
     privatekey: 'awg_privatekey', address: 'awg_address', listenport: 'awg_listenport',
@@ -146,7 +162,8 @@ var CONF_PEER_KEYS = {
     allowedips: 'awg_peer_allowedips', persistentkeepalive: 'awg_peer_keepalive'
 };
 // Merlin drops everything after a space in some values: strip blanks here.
-var NO_SPACE_FIELDS = {awg_peer_allowedips: 1, awg_address: 1, awg_dns: 1};
+var NO_SPACE_FIELDS = {awg_peer_allowedips: 1, awg_address: 1, awg_dns: 1,
+    awg_doh_url: 1, awg_doh_url2: 1, awg_doh_bootstrap: 1};
 var WG_KEY_RE = /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=$/;
 
 function escHtml(s){
@@ -332,6 +349,13 @@ function loadSettings(){
     }
     document.getElementById('default_policy').value = custom_settings.awg_default_policy || 'direct';
     document.getElementById('awg_autostart').checked = (custom_settings.awg_autostart !== '0');
+    // DoH: never saved = the defaults; a saved empty secondary = none
+    document.getElementById('awg_doh').checked = (custom_settings.awg_doh === '1');
+    if(!custom_settings.awg_doh_url) setVal('awg_doh_url', DOH_DEFAULT_URL);
+    if(custom_settings.awg_doh_url2 === undefined) setVal('awg_doh_url2', DOH_DEFAULT_URL2);
+    syncDohPreset(1);
+    syncDohPreset(2);
+    updateDohVisibility();
     loadClients();
     loadGeoSettings();
     updateGeoVisibility();
@@ -357,7 +381,42 @@ function validateForm(){
         if(mac && !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mac)) return 'Неверный MAC устройства: ' + mac;
         if(!ip && !mac) return 'У каждого устройства должен быть IP или MAC.';
     }
+    if(document.getElementById('awg_doh').checked){
+        var u1 = getVal('awg_doh_url'), u2 = getVal('awg_doh_url2'), bs = getVal('awg_doh_bootstrap').replace(/\s+/g, '');
+        if(!DOH_URL_RE.test(u1)) return 'Адрес основного DoH-сервера должен начинаться с https:// (например https://dns.google/dns-query).';
+        if(u2 && !DOH_URL_RE.test(u2)) return 'Адрес запасного DoH-сервера должен начинаться с https://.';
+        if(bs && !/^\d{1,3}(\.\d{1,3}){3}(,\d{1,3}(\.\d{1,3}){3})*$/.test(bs)) return 'Bootstrap DNS: IPv4-адреса через запятую, например 1.1.1.1,8.8.8.8.';
+    }
     return '';
+}
+
+// ---- DoH ----
+function syncDohPreset(n){
+    var url = getVal(n === 1 ? 'awg_doh_url' : 'awg_doh_url2');
+    var sel = document.getElementById('doh_preset' + n);
+    sel.value = DOH_PRESET_URLS.indexOf(url) >= 0 ? url : (n === 2 && !url ? 'none' : 'custom');
+}
+function dohPresetChanged(n){
+    var sel = document.getElementById('doh_preset' + n);
+    var id = n === 1 ? 'awg_doh_url' : 'awg_doh_url2';
+    if(sel.value === 'none') setVal(id, '');
+    else if(sel.value !== 'custom') setVal(id, sel.value);
+    else document.getElementById(id).focus();
+}
+function updateDohVisibility(){
+    var on = document.getElementById('awg_doh').checked;
+    var rows = document.querySelectorAll('.doh_row');
+    for(var i = 0; i < rows.length; i++) rows[i].style.display = on ? '' : 'none';
+}
+function updateDohStatus(s){
+    var on = document.getElementById('awg_doh').checked;
+    var st = s.doh_state || 'off';
+    var el = document.getElementById('doh_state');
+    var txt = st === 'off' ? '' : (DOH_STATES[st] || st);
+    if(st === 'active' && s.doh_urls) txt += ': ' + s.doh_urls;
+    el.textContent = txt;
+    el.style.color = st === 'active' ? '#5cb85c' : (st === 'fallback' || st === 'error' ? '#f66' : '#888');
+    document.getElementById('doh_dot_warn').style.display = (on && s.dot_enabled) ? '' : 'none';
 }
 
 function saveSettings(){
@@ -379,6 +438,7 @@ function saveSettings(){
     custom_settings.awg_initdata = '';
     custom_settings.awg_default_policy = document.getElementById('default_policy').value;
     custom_settings.awg_autostart = document.getElementById('awg_autostart').checked ? '1' : '0';
+    custom_settings.awg_doh = document.getElementById('awg_doh').checked ? '1' : '0';
     custom_settings.awg_clients = serializeClients();
     custom_settings.awg_geosite_services = document.getElementById('awg_geosite_services').value;
     custom_settings.awg_geoip_services = document.getElementById('awg_geoip_services').value;
@@ -388,7 +448,7 @@ function saveSettings(){
 
     if(!confirm('Сохранить настройки?\nЕсли туннель запущен и изменились ключи, адрес или параметры обфускации, он будет перезапущен.')) return;
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
-    runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 120, true);
+    runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 240, true);
 }
 
 // === Маршрутизация: по устройствам с индивидуальными политиками ===
@@ -603,6 +663,7 @@ function updateStatusUI(s){
     var peers = document.getElementById('awg_peers');
     var logbox = document.getElementById('awg_log');
 
+    updateDohStatus(s);
     if(s.version){
         currentVersion = s.version;
         document.getElementById('awg_version_info').textContent = 'v' + s.version;
@@ -1250,6 +1311,61 @@ function initTagList(fieldId, opts){
                 </table>
 
                 </div>
+
+                <!-- ==================== DoH ==================== -->
+                <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
+                <thead><tr><td colspan="2">DNS через HTTPS (DoH) — для всей сети</td></tr></thead>
+                <tr>
+                    <th width="35%">DoH</th>
+                    <td>
+                        <label><input type="checkbox" id="awg_doh" onchange="updateDohVisibility();"> DNS-запросы роутера и всех устройств — через HTTPS</label>
+                        <div id="doh_state" style="font-size:11px; margin-top:3px; color:#888;"></div>
+                        <div id="doh_dot_warn" style="display:none; font-size:11px; margin-top:3px; color:#fc0;">
+                            Включён стоковый DNS-over-TLS (WAN &gt; DNS Privacy Protocol). Пока включён DoH, он не используется — его можно выключить.
+                        </div>
+                    </td>
+                </tr>
+                <tr class="doh_row">
+                    <th>Основной DoH-сервер</th>
+                    <td>
+                        <select id="doh_preset1" class="input_option" onchange="dohPresetChanged(1);">
+                            <option value="https://cloudflare-dns.com/dns-query">Cloudflare</option>
+                            <option value="https://dns.google/dns-query">Google</option>
+                            <option value="https://dns.quad9.net/dns-query">Quad9</option>
+                            <option value="https://dns.adguard-dns.com/dns-query">AdGuard (блокирует рекламу)</option>
+                            <option value="https://unfiltered.adguard-dns.com/dns-query">AdGuard без фильтрации</option>
+                            <option value="custom">Свой URL</option>
+                        </select>
+                        <input type="text" class="input_32_table" id="awg_doh_url" maxlength="255" style="width:60%;" placeholder="https://dns.example.com/dns-query">
+                    </td>
+                </tr>
+                <tr class="doh_row">
+                    <th>Запасной DoH-сервер</th>
+                    <td>
+                        <select id="doh_preset2" class="input_option" onchange="dohPresetChanged(2);">
+                            <option value="none">Нет</option>
+                            <option value="https://cloudflare-dns.com/dns-query">Cloudflare</option>
+                            <option value="https://dns.google/dns-query">Google</option>
+                            <option value="https://dns.quad9.net/dns-query">Quad9</option>
+                            <option value="https://dns.adguard-dns.com/dns-query">AdGuard (блокирует рекламу)</option>
+                            <option value="https://unfiltered.adguard-dns.com/dns-query">AdGuard без фильтрации</option>
+                            <option value="custom">Свой URL</option>
+                        </select>
+                        <input type="text" class="input_32_table" id="awg_doh_url2" maxlength="255" style="width:60%;" placeholder="необязательно">
+                    </td>
+                </tr>
+                <tr class="doh_row">
+                    <th>Bootstrap DNS<br><span style="font-weight:normal; font-size:11px; color:#888;">чтобы найти адрес DoH-сервера</span></th>
+                    <td>
+                        <input type="text" class="input_32_table" id="awg_doh_bootstrap" maxlength="100" placeholder="1.1.1.1,8.8.8.8,9.9.9.9">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">
+                            При первом включении из Entware ставится https-dns-proxy. Если DoH-серверы не отвечают,
+                            роутер временно вернётся на обычный DNS и будет проверять их каждые 2 минуты.
+                            Устройства, которым DNS Director или VPN-клиент роутера назначает свой DNS, идут мимо DoH.
+                        </div>
+                    </td>
+                </tr>
+                </table>
 
                 <!-- Apply -->
                 <div style="margin-top:12px; text-align:center;">

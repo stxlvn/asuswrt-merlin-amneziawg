@@ -27,6 +27,7 @@ REPO="stxlvn/asuswrt-merlin-amneziawg"
 : "${SYS_ROOT:=}"                       # "" on the router; a fake root in tests/
 : "${MENU_TREE_TMP:=$SYS_ROOT/tmp/menuTree.js}"
 : "${VERIFY_TIMEOUT:=60}"                # seconds to wait for the first handshake
+: "${OPT_DIR:=/opt}"                     # Entware root
 
 # Entware binaries are not on PATH when called from httpd/cron/service-event.
 export PATH="$AWG_PATH_PREFIX:$PATH"
@@ -66,6 +67,21 @@ SET_DNS="awg_dns"     # IPv4 answers dnsmasq got for GeoSite/custom domains
 SET_DNS6="awg_dns6"   # IPv6 answers for the same domains (IPv6 leak guard)
 
 DOH_IPS="8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
+
+# DNS over HTTPS for the whole network (see the DoH section)
+DOH_BIN="https-dns-proxy"
+DOH_PORTS="5153 5154"                  # one local proxy per resolver URL
+DOH_SERVERS="$RUN_DIR/doh.servers"     # dnsmasq servers-file while DoH is active
+DOH_ACTIVE="$RUN_DIR/doh.active"       # dnsmasq should use the proxies (read by dnsmasq.postconf)
+DOH_WANTED="$RUN_DIR/doh.wanted"       # generation id the respawn loops run under
+DOH_STATE="$RUN_DIR/doh.state"         # off|install|time|starting|active|fallback|error
+DOH_FAILS="$RUN_DIR/doh.fails"
+DOH_CFG="$RUN_DIR/doh.cfg"             # settings the running proxies were started with
+DOH_ENTWARE_INIT="$OPT_DIR/etc/init.d/S09https-dns-proxy"
+DOH_URL_DEFAULT="https://cloudflare-dns.com/dns-query"
+DOH_BOOTSTRAP_DEFAULT="1.1.1.1,8.8.8.8,9.9.9.9"
+# RFC 8484 section 4.1.1 example query (www.example.com A), for reachability checks
+DOH_PROBE="AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB"
 
 # Names must match files that exist upstream in itdoginfo/allow-domains
 # (see geosite_path). Mirrored as geoIpList/geoSiteList in the web page.
@@ -848,6 +864,336 @@ dnsmasq_sync(){ # dnsmasq_sync 1|0
 }
 
 # =============================================================
+# DNS over HTTPS for the whole network (https-dns-proxy from Entware)
+#
+# dnsmasq keeps serving the LAN (and the ipset= domain rules); only its
+# upstream changes. While DoH is active, dnsmasq.postconf points
+# servers-file= at $DOH_SERVERS (the local proxies) instead of
+# /tmp/resolv.dnsmasq. That file is where the firmware puts the ISP servers
+# and, with its own DNS-over-TLS on, stubby's 127.0.1.1, so neither is used.
+# Every regeneration of dnsmasq.conf ends in dnsmasq.postconf, and a SIGHUP
+# re-reads our file, so a firmware DNS change cannot switch DoH off.
+# Independent of the tunnel: it runs with the tunnel stopped too.
+# =============================================================
+
+doh_enabled(){ [ "$(setting awg_doh)" = 1 ]; }
+doh_state_set(){ printf '%s\n' "$1" > "$DOH_STATE"; }
+is_doh_url(){ printf '%s' "$1" | grep -qE '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^ ]*)?$'; }
+url_host(){ printf '%s' "$1" | sed 's|^https://||; s|[/:].*$||'; }
+
+# Resolver URLs to run, primary first, one per line; the default one when
+# none of the configured URLs is usable. Silent: doh_urls_check logs.
+doh_urls(){
+    for _du in "$(setting awg_doh_url)" "$(setting awg_doh_url2)"; do
+        is_doh_url "$_du" && echo "$_du"
+    done | awk '!seen[$0]++ { n++; print } END { if (!n) print "'"$DOH_URL_DEFAULT"'" }'
+}
+
+doh_urls_check(){
+    for _du in "$(setting awg_doh_url)" "$(setting awg_doh_url2)"; do
+        [ -z "$_du" ] || is_doh_url "$_du" || log_msg "WARNING: DoH: bad resolver URL skipped: $_du"
+    done
+}
+
+# Plain DNS servers https-dns-proxy (and our checks) resolve the resolver's
+# own name with, so DoH never depends on dnsmasq, i.e. on itself.
+doh_bootstrap(){
+    _dbs=""
+    for _dip in $(csv_words "$(setting awg_doh_bootstrap)"); do
+        is_ipv4 "$_dip" && _dbs="$_dbs${_dbs:+,}$_dip"
+    done
+    echo "${_dbs:-$DOH_BOOTSTRAP_DEFAULT}"
+}
+
+doh_cfg(){ printf '%s|%s|%s' "$(setting awg_doh)" "$(doh_urls | tr '\n' ' ')" "$(doh_bootstrap)"; }
+
+doh_install(){
+    have "$DOH_BIN" && return 0
+    have opkg || { log_msg "ERROR: DoH needs Entware (opkg not found)"; return 1; }
+    doh_state_set install
+    status_write
+    log_msg "DoH: installing $DOH_BIN from Entware..."
+    if ! opkg install "$DOH_BIN" > "$RUN_DIR/opkg.log" 2>&1; then
+        opkg update >> "$RUN_DIR/opkg.log" 2>&1
+        opkg install "$DOH_BIN" >> "$RUN_DIR/opkg.log" 2>&1
+    fi
+    if ! have "$DOH_BIN"; then
+        log_msg "ERROR: DoH: cannot install $DOH_BIN: $(tail -n 2 "$RUN_DIR/opkg.log" 2>/dev/null | tr '\n' ' ')"
+        return 1
+    fi
+    log_msg "DoH: $DOH_BIN installed"
+}
+
+# Entware's init script starts its own instance (Google on :5053) at every
+# boot, and its "stop" is `killall https-dns-proxy`, which takes ours down too.
+doh_entware_service_off(){
+    [ -x "$DOH_ENTWARE_INIT" ] || return 0
+    "$DOH_ENTWARE_INIT" stop >/dev/null 2>&1
+    chmod -x "$DOH_ENTWARE_INIT"
+    log_msg "DoH: autostart of Entware's own $DOH_BIN disabled (the addon runs it)"
+}
+
+# Respawn loop for one proxy. It stops by itself once $DOH_WANTED holds
+# another generation (restart) or is gone (stop): no pids to kill.
+doh_loop(){ # doh_loop <generation> <port> <url> <bootstrap>
+    while :; do
+        _dg=""
+        read -r _dg 2>/dev/null < "$DOH_WANTED"
+        [ "$_dg" = "$1" ] || break
+        "$DOH_BIN" -a 127.0.0.1 -p "$2" -b "$4" -r "$3" -4 -l "$RUN_DIR/doh.$2.log" >/dev/null 2>&1
+        sleep 3
+    done
+}
+
+doh_proxy_stop(){
+    rm -f "$DOH_WANTED" "$DOH_CFG"
+    killall "$DOH_BIN" 2>/dev/null
+    return 0
+}
+
+# Start one proxy per resolver URL and write the matching servers file.
+doh_proxy_start(){
+    doh_proxy_stop
+    doh_entware_service_off
+    mypid
+    _dgen="$MYPID.$(date +%s)"
+    echo "$_dgen" > "$DOH_WANTED"
+    _dbs=$(doh_bootstrap)
+    # shellcheck disable=SC2086
+    set -- $DOH_PORTS
+    : > "$DOH_SERVERS.new"
+    _dn=0
+    for _du in $(doh_urls); do
+        [ $# -gt 0 ] || break
+        ( doh_loop "$_dgen" "$1" "$_du" "$_dbs" ) </dev/null >/dev/null 2>&1 &
+        echo "server=127.0.0.1#$1" >> "$DOH_SERVERS.new"
+        _dn=$((_dn + 1))
+        shift
+    done
+    mv -f "$DOH_SERVERS.new" "$DOH_SERVERS"
+    doh_cfg > "$DOH_CFG"
+    [ "$_dn" -gt 0 ]
+}
+
+# At least one proxy is listening (a proxy listens even while its resolver
+# is unreachable: that is what doh_reachable is for).
+doh_listening(){
+    [ -s "$DOH_SERVERS" ] || return 1
+    have netstat || { pidof "$DOH_BIN" >/dev/null 2>&1; return; }
+    _dl_ports=$(sed -n 's/^server=127\.0\.0\.1#//p' "$DOH_SERVERS" | tr '\n' ' ')
+    netstat -lnu 2>/dev/null | awk -v ports=" $_dl_ports" '
+        { n = split($4, a, ":"); if (a[1] == "127.0.0.1" && index(ports, " " a[n] " ")) ok = 1 }
+        END { exit !ok }'
+}
+
+# First IPv4 address of <host>, asked straight from <dns ip>. Handles both
+# busybox nslookup output styles ("Address 1: ip name" and "Address: ip").
+resolve_via(){ # resolve_via <host> <dns ip>
+    nslookup "$1" "$2" 2>/dev/null | awk '
+        /^Name:/ { n = 1; next }
+        n && /^Address/ { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print $i; exit } }'
+}
+
+# A real RFC 8484 query to <url>, answered with HTTP 200. The resolver's
+# name is looked up through the bootstrap servers, not through dnsmasq:
+# while DoH is broken dnsmasq is broken too, and the check must not depend
+# on what it checks.
+doh_url_ok(){ # doh_url_ok <url>
+    _dh=$(url_host "$1")
+    _dres=""
+    if ! is_ipv4 "$_dh"; then
+        _dip=""
+        for _db in $(csv_words "$(doh_bootstrap)"); do
+            _dip=$(resolve_via "$_dh" "$_db")
+            [ -n "$_dip" ] && break
+        done
+        [ -n "$_dip" ] || return 1
+        _dport=$(printf '%s' "$1" | sed -n 's|^https://[^/:]*:\([0-9]*\).*|\1|p')
+        _dres="--resolve $_dh:${_dport:-443}:$_dip"
+    fi
+    case "$1" in
+        *\?*) _dq="$1&dns=$DOH_PROBE" ;;
+        *)    _dq="$1?dns=$DOH_PROBE" ;;
+    esac
+    # shellcheck disable=SC2086
+    _dcode=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 \
+        -H 'accept: application/dns-message' $_dres "$_dq" 2>/dev/null)
+    [ "$_dcode" = 200 ]
+}
+
+doh_reachable(){
+    for _du in $(doh_urls); do
+        doh_url_ok "$_du" && return 0
+    done
+    return 1
+}
+
+doh_conf_applied(){ grep -qF "servers-file=$DOH_SERVERS" "$DNSMASQ_ACTIVE_CONF" 2>/dev/null; }
+
+doh_deactivate(){
+    [ -f "$DOH_ACTIVE" ] || return 0
+    rm -f "$DOH_ACTIVE"
+    dnsmasq_restart_idle
+    log_msg "DoH: dnsmasq is back on the normal DNS servers"
+}
+
+# Switch dnsmasq to the proxies and check that names really resolve.
+doh_activate(){
+    touch "$DOH_ACTIVE"
+    dnsmasq_restart_idle
+    if ! doh_conf_applied; then
+        log_msg "ERROR: DoH: dnsmasq did not take the DoH servers (Administration > System > 'Enable JFFS custom scripts and configs'?), staying on the normal DNS"
+        doh_deactivate
+        doh_state_set error
+        return 1
+    fi
+    # dnsmasq was just restarted: its cache is empty, this goes upstream.
+    if ! wait_for 10 nslookup example.com 127.0.0.1 >/dev/null 2>&1; then
+        log_msg "WARNING: DoH: no answers through the DoH resolvers, back to the normal DNS for now (retry every 2 min)"
+        doh_deactivate
+        doh_state_set fallback
+        return 1
+    fi
+    echo 0 > "$DOH_FAILS"
+    doh_state_set active
+    log_msg "DoH active: $(doh_urls | tr '\n' ' ')"
+}
+
+# Proxies are running: switch dnsmasq over if the resolvers answer.
+doh_switch(){
+    if ! doh_reachable; then
+        log_msg "WARNING: DoH: resolvers unreachable ($(doh_urls | tr '\n' ' ')), keeping the normal DNS (retry every 2 min)"
+        doh_deactivate
+        doh_state_set fallback
+        return 1
+    fi
+    if ! wait_for 5 doh_listening; then
+        log_msg "WARNING: DoH: $DOH_BIN is not listening yet (retry every 2 min)"
+        doh_state_set starting
+        return 1
+    fi
+    if [ -f "$DOH_ACTIVE" ] && doh_conf_applied; then
+        killall -HUP dnsmasq 2>/dev/null   # re-read the servers file
+        echo 0 > "$DOH_FAILS"
+        doh_state_set active
+        return 0
+    fi
+    doh_activate
+}
+
+# Bring DoH to what the settings ask for. Lock must be held.
+doh_apply(){
+    if ! doh_enabled; then
+        [ -f "$DOH_WANTED" ] || [ -f "$DOH_ACTIVE" ] || { doh_state_set off; return 0; }
+        doh_deactivate
+        doh_proxy_stop
+        cru d awg_doh 2>/dev/null
+        rm -f "$DOH_SERVERS" "$DOH_FAILS"
+        doh_state_set off
+        log_msg "DoH: off"
+        return 0
+    fi
+    cru a awg_doh "*/2 * * * * $SELF doh_check"
+    doh_install || { doh_state_set error; return 1; }
+    doh_urls_check
+    [ "$(nvram_get_safe dnspriv_enable)" = 1 ] &&
+        log_msg "WARNING: DoH: the firmware's DNS-over-TLS is on too; it is not used while DoH is on (WAN > DNS Privacy Protocol: None)"
+    if ! doh_proxy_start; then
+        log_msg "ERROR: DoH: no valid resolver URL"
+        doh_state_set error
+        return 1
+    fi
+    # TLS needs a correct clock, and until the first NTP sync it is not.
+    if [ "$(nvram_get_safe ntp_ready)" != 1 ]; then
+        log_msg "DoH: waiting for the router clock to sync (NTP) before switching DNS"
+        doh_deactivate
+        doh_state_set time
+        return 0
+    fi
+    doh_switch
+    return 0
+}
+
+# Save from the web UI: touch DoH only when its settings changed.
+doh_apply_if_changed(){
+    if doh_enabled && [ -f "$DOH_WANTED" ] && [ "$(doh_cfg)" = "$(cat "$DOH_CFG" 2>/dev/null)" ]; then
+        return 0
+    fi
+    doh_apply
+}
+
+# Cron every 2 minutes while DoH is on.
+do_doh_check(){
+    lock_busy && return 0
+    lock_acquire || return 0
+    if ! doh_enabled; then
+        doh_apply
+        cru d awg_doh 2>/dev/null
+        lock_release
+        status_write
+        return 0
+    fi
+    for _df in "$RUN_DIR"/doh.*.log; do
+        [ -f "$_df" ] && [ "$(wc -c < "$_df")" -gt 65536 ] && tail -n 50 "$_df" > "$_df.tmp" && mv -f "$_df.tmp" "$_df"
+    done
+    if ! have "$DOH_BIN"; then
+        # Removed behind our back: no opkg runs from cron, Apply reinstalls.
+        [ "$(cat "$DOH_STATE" 2>/dev/null)" = error ] ||
+            log_msg "ERROR: DoH: $DOH_BIN is missing, normal DNS in use (press Apply to reinstall it)"
+        doh_deactivate
+        doh_state_set error
+        lock_release
+        status_write
+        return 0
+    elif [ ! -f "$DOH_WANTED" ] || ! doh_listening; then
+        log_msg "DoH: $DOH_BIN is not running, restarting it"
+        doh_proxy_start
+    fi
+    if [ "$(nvram_get_safe ntp_ready)" != 1 ]; then
+        doh_state_set time
+    elif [ -f "$DOH_ACTIVE" ]; then
+        if ! doh_conf_applied; then
+            log_msg "WARNING: DoH: dnsmasq lost the DoH servers (another dnsmasq.postconf?), restarting dnsmasq"
+            dnsmasq_restart_idle
+        fi
+        if doh_reachable; then
+            echo 0 > "$DOH_FAILS"
+            doh_state_set active
+        else
+            _dfails=$(( $(cat "$DOH_FAILS" 2>/dev/null || echo 0) + 1 ))
+            echo "$_dfails" > "$DOH_FAILS"
+            if [ "$_dfails" -ge 2 ]; then
+                log_msg "WARNING: DoH: resolvers unreachable twice in a row, back to the normal DNS for now"
+                doh_deactivate
+                doh_state_set fallback
+            fi
+        fi
+    else
+        doh_switch
+    fi
+    lock_release
+    status_write
+}
+
+# Called by /jffs/scripts/dnsmasq.postconf with the freshly generated
+# dnsmasq.conf, synchronously, before dnsmasq starts. Must never break it.
+do_dnsmasq_postconf(){ # do_dnsmasq_postconf <dnsmasq.conf>
+    [ -f "$1" ] && [ -f "$DOH_ACTIVE" ] && [ -s "$DOH_SERVERS" ] || return 0
+    # Upstreams given by address (server=1.2.3.4, also from dnsmasq.conf.add)
+    # would get queries past DoH; server=/domain/... lines stay.
+    awk -v sf="$DOH_SERVERS" '
+        /^servers-file=/ { if (!done) print "servers-file=" sf; done = 1; next }
+        /^resolv-file=/ { next }
+        /^server=/ && !/^server=\// { next }
+        /^no-resolv$/ { nr = 1 }
+        { print }
+        END { if (!nr) print "no-resolv"; if (!done) print "servers-file=" sf }' "$1" > "$1.awg" &&
+        cat "$1.awg" > "$1"
+    rm -f "$1.awg"
+    return 0
+}
+
+# =============================================================
 # Firewall
 # All rules live in our own chains; teardown = unhook + flush + delete.
 # =============================================================
@@ -1431,6 +1777,15 @@ reapply_if_running(){
 
 # Called at boot by /opt/etc/init.d/S99amneziawg (Entware post-mount).
 do_boot(){
+    # DoH does not depend on the tunnel or its autostart. Before the first
+    # NTP sync it only starts the proxies; the 2-minute check switches DNS.
+    if doh_enabled; then
+        (
+            wait_for 120 has_default_route
+            lock_acquire && { doh_apply; lock_release; }
+            status_write
+        ) </dev/null >/dev/null 2>&1 &
+    fi
     if [ "$(setting awg_autostart)" = 0 ]; then
         log_msg "Autostart disabled"
         status_write
@@ -1474,6 +1829,8 @@ do_saveconf(){
     sleep 1
     settings_reload
     lock_acquire || return 1
+    # DoH is independent of the tunnel config: apply it even when that is bad.
+    doh_apply_if_changed
     gen_config
     _rc=$?
     _changed=$CONFIG_CHANGED
@@ -1588,6 +1945,9 @@ status_write(){
         printf 'r\tgeo_downloaded\t%s\n' "$_geo_dl"
         printf 'r\tautostart\t%s\n' "$([ "$(setting awg_autostart)" = 0 ] && echo false || echo true)"
         printf 'r\twanted\t%s\n' "$([ -f "$WANTED_FLAG" ] && echo true || echo false)"
+        printf 's\tdoh_state\t%s\n' "$(cat "$DOH_STATE" 2>/dev/null || echo off)"
+        printf 's\tdoh_urls\t%s\n' "$([ -s "$DOH_CFG" ] && cut -d'|' -f2 "$DOH_CFG")"
+        printf 'r\tdot_enabled\t%s\n' "$([ "$(nvram_get_safe dnspriv_enable)" = 1 ] && echo true || echo false)"
         [ -f "$OP_FILE" ] && printf 'o\t%s\n' "$(cat "$OP_FILE")"
         [ -n "$_dump" ] && printf '%s\n' "$_dump" | sed 's/^/d\t/'
         [ -f "$LOG_FILE" ] && tail -n 30 "$LOG_FILE" | sed 's/^/l\t/'
@@ -1712,10 +2072,13 @@ hooks_install(){
     hook_set wan-event "$_s wan_event \"\$1\" \"\$2\" & # AmneziaWG"
     hook_set firewall-start "$_s firewall_restart & # AmneziaWG"
     hook_set services-start "$_s mount_ui & # AmneziaWG"
+    # Synchronous on purpose: it edits dnsmasq.conf before dnsmasq starts.
+    # A no-op while DoH is not active.
+    hook_set dnsmasq.postconf "$_s dnsmasq_postconf \"\$1\" # AmneziaWG"
 }
 
 hooks_remove(){
-    for _h in service-event wan-event firewall-start services-start; do
+    for _h in service-event wan-event firewall-start services-start dnsmasq.postconf; do
         [ -f "$JFFS_SCRIPTS/$_h" ] && hook_set "$_h" ""
     done
 }
@@ -1747,6 +2110,14 @@ do_mount_ui(){
 
 do_uninstall(){ # do_uninstall [purge]
     do_stop
+    # DNS back to the firmware's servers while the postconf hook still exists
+    # (it is a no-op without the active flag). The package stays installed.
+    if [ -f "$DOH_WANTED" ] || [ -f "$DOH_ACTIVE" ]; then
+        doh_deactivate
+        doh_proxy_stop
+        log_msg "DoH stopped; $DOH_BIN stays installed (opkg remove $DOH_BIN to remove it)"
+    fi
+    cru d awg_doh 2>/dev/null
     hooks_remove
     page_slots_remove
     menu_tree_patch ""
@@ -1827,6 +2198,8 @@ main(){
         service_event)    do_service_event "$2" "$3" ;;
         wan_event)        do_wan_event "$2" "$3" ;;
         firewall_restart) do_firewall_restart ;;
+        doh_check)        do_doh_check ;;
+        dnsmasq_postconf) do_dnsmasq_postconf "$2" ;;
         version)          echo "$AWG_VERSION" ;;
         *)                usage; return 1 ;;
     esac

@@ -130,6 +130,14 @@ userspace operation unconditionally.
   new, nothing otherwise. At most 300 domains are pre-resolved.
 - Web UI ops: the page sends `awg<action>_<token>`; the backend writes `$RUN_DIR/op` and the status JSON `op`
   field; the page waits for `op.id == token`.
+- DoH (whole network, independent of the tunnel): `https-dns-proxy` (Entware, installed on first enable; Entware's
+  own `S09https-dns-proxy` autostart is chmod -x'ed because its stop is `killall`) on 127.0.0.1:5153/5154, one per
+  resolver URL, each in a respawn loop keyed by a generation id in `$RUN_DIR/doh.wanted`. While
+  `$RUN_DIR/doh.active` exists, `dnsmasq.postconf` (synchronous hook) swaps `servers-file=` for
+  `$RUN_DIR/doh.servers` and drops bare `server=<ip>` lines; the firmware's DoT/ISP servers live in
+  /tmp/resolv.dnsmasq, which dnsmasq then never reads. Switch only after `ntp_ready=1`; health check (cron
+  `awg_doh`, 2 min) = RFC 8484 GET with `curl --resolve` from the bootstrap servers (never through dnsmasq), two
+  misses = fallback to plain DNS. States in `$RUN_DIR/doh.state` -> status `doh_state`.
 - Status: `/www/user/awg_status.htm`, JSON from one awk program with proper escaping, written atomically.
 - Log: `/tmp/amneziawg/amneziawg.log` (+ syslog tag `amneziawg`); daemon stderr in `/tmp/amneziawg/daemon.log`
   (`LOG_LEVEL=error`, so a Go runtime crash is no longer lost to /dev/null).

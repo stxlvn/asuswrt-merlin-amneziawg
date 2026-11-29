@@ -357,14 +357,102 @@ def awg(st, args):
     return 1
 
 
+# ---------------------------------------------------------------- DoH / dnsmasq
+
+def doh_proxy(args):
+    """https-dns-proxy: 'listens' (state doh[port]) until killall, a new
+    generation in doh.wanted, or the test's run dir is gone."""
+    port = args[args.index("-p") + 1]
+    wanted = os.path.join(os.environ["RUN_DIR"], "doh.wanted")
+    with Locked():
+        st = load()
+        kills = st.get("doh_kills", 0)
+        st.setdefault("doh", {})[port] = {"url": args[args.index("-r") + 1],
+                                          "bootstrap": args[args.index("-b") + 1]}
+        save(st)
+    gen = open(wanted).read() if os.path.exists(wanted) else None
+    for _ in range(600):
+        time.sleep(0.1)
+        if not os.path.exists(wanted) or open(wanted).read() != gen:
+            break
+        if load().get("doh_kills", 0) != kills:
+            break
+    with Locked():
+        st = load()
+        st.get("doh", {}).pop(port, None)
+        save(st)
+    return 0
+
+
+def dnsmasq_regen():
+    """Like the firmware: dnsmasq.conf = generated part + dnsmasq.conf.add,
+    then /jffs/scripts/dnsmasq.postconf runs on it."""
+    conf = os.environ["DNSMASQ_ACTIVE_CONF"]
+    base = "pid-file=/var/run/dnsmasq.pid\nno-resolv\nservers-file=/tmp/resolv.dnsmasq\n" + env("DNSMASQ_EXTRA")
+    inc = os.environ.get("DNSMASQ_INCLUDE", "")
+    if inc and os.path.exists(inc):
+        base += open(inc).read()
+    with open(conf, "w", newline="\n") as f:
+        f.write(base)
+    hook = os.path.join(os.environ["JFFS_SCRIPTS"], "dnsmasq.postconf")
+    if os.path.exists(hook):
+        text = open(hook).read().replace("/jffs/addons/amneziawg/amneziawg.sh", env("SCRIPT"))
+        tmp = os.path.join(SIM, "postconf.sh")
+        with open(tmp, "w", newline="\n") as f:
+            f.write(text)
+        import subprocess
+        subprocess.run(json.loads(env("SHELL", '["sh"]')) + [tmp, conf], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    with Locked():
+        st = load()
+        st["dnsmasq_restarts"] = st.get("dnsmasq_restarts", 0) + 1
+        save(st)
+
+
+def opkg(args):
+    if args[:1] == ["install"] and args[1:2] == ["https-dns-proxy"]:
+        if env("OPKG_FAIL") == "1":
+            sys.stderr.write("Collected errors: * Unknown package 'https-dns-proxy'.\n")
+            return 255
+        bindir = env("BINDIR")
+        with open(os.path.join(bindir, "https-dns-proxy"), "w", newline="\n") as f:
+            f.write('#!/bin/sh\nexec "$SIM_PYTHON" -I "$SIM_PY" https-dns-proxy "$@"\n')
+        os.chmod(os.path.join(bindir, "https-dns-proxy"), 0o755)
+        init = os.path.join(os.environ["OPT_DIR"], "etc", "init.d", "S09https-dns-proxy")
+        os.makedirs(os.path.dirname(init), exist_ok=True)
+        with open(init, "w", newline="\n") as f:
+            f.write('#!/bin/sh\n[ "$1" = stop ] && killall https-dns-proxy\nexit 0\n')
+        os.chmod(init, 0o755)
+    return 0
+
+
 def main():
     name = sys.argv[1]
     args = sys.argv[2:]
     with open(CALLS, "a", encoding="utf-8") as f:
         f.write(name + " " + " ".join(args) + "\n")
 
-    if name in ("logger", "sleep", "modprobe", "rmmod", "conntrack", "nslookup"):
+    if name in ("logger", "sleep", "modprobe", "rmmod", "conntrack"):
         return 0
+    if name == "nslookup":
+        # nslookup <host> <server>: a plain query to a bootstrap server gets
+        # an answer; through dnsmasq (127.0.0.1) it follows SIM_NSLOOKUP_FAIL.
+        if len(args) > 1 and args[1] != "127.0.0.1":
+            if env("BOOTSTRAP_FAIL") == "1":
+                return 1
+            out("Server:\t\t%s\nAddress:\t%s#53\n\nName:\t%s\nAddress: 104.16.248.249\n" % (args[1], args[1], args[0]))
+            return 0
+        if args and args[0] != "localhost" and env("NSLOOKUP_FAIL") == "1":
+            return 1
+        return 0
+    if name == "https-dns-proxy":
+        return doh_proxy(args)
+    if name == "netstat":
+        for port in sorted(load().get("doh", {})):
+            out("udp        0      0 127.0.0.1:%s          0.0.0.0:*\n" % port)
+        return 0
+    if name == "opkg":
+        return opkg(args)
     if name == "lsmod":
         return 0
     if name == "mknod":
@@ -386,6 +474,8 @@ def main():
             return 0
         return 1
     if name == "service":
+        if args == ["restart_dnsmasq"] and env("DNSMASQ_REGEN") == "1":
+            dnsmasq_regen()
         return 0
     if name == "killall":
         if "amneziawg-go" in args:
@@ -393,11 +483,22 @@ def main():
                 st = load()
                 st["daemon_dead"] = True
                 save(st)
+        if "https-dns-proxy" in args:
+            with Locked():
+                st = load()
+                st["doh_kills"] = st.get("doh_kills", 0) + 1
+                st["doh"] = {}
+                save(st)
+        if "-HUP" in args and "dnsmasq" in args:
+            with Locked():
+                st = load()
+                st["dnsmasq_hups"] = st.get("dnsmasq_hups", 0) + 1
+                save(st)
         return 0
     if name == "nvram":
         key = args[1] if len(args) > 1 else ""
         defaults = {"rc_support": "am_addons wireguard", "ipv6_service": "disabled",
-                    "jffs2_scripts": "1", "rc_service": ""}
+                    "jffs2_scripts": "1", "rc_service": "", "ntp_ready": "1", "dnspriv_enable": "0"}
         v = os.environ.get("SIM_NVRAM_" + key, defaults.get(key, ""))
         out(v + "\n")
         return 0
@@ -417,6 +518,10 @@ def main():
     if name == "curl":
         outfile = args[args.index("-o") + 1] if "-o" in args else None
         url = [x for x in args if x.startswith("http")][-1]
+        if "dns=" in url:   # RFC 8484 probe of a DoH resolver
+            fail = env("DOH_FAIL") == "1" or any(h in url for h in env("DOH_FAIL_HOSTS").split() if h)
+            out("000" if fail else "200")
+            return 0
         code = "404"
         rel = url.split("/main/", 1)[-1] if "/main/" in url else ""
         src = os.path.join(FIXTURES, rel) if rel else ""

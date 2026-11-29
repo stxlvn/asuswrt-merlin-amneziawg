@@ -41,6 +41,7 @@ Other ARM Merlin routers should also work.
 - **GeoSite domain routing** -- domain lists via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) + dnsmasq ipset
 - **Custom domains & IPs** -- manual domain and CIDR entries
 - **DNS interception** -- forces DNS through dnsmasq, blocks DoH/DoT for reliable geo routing
+- **DNS over HTTPS for the whole network** -- the router's and every device's DNS goes out over HTTPS (the firmware only has DoT), with a secondary server and a fall back to plain DNS while DoH is unreachable
 - **MSS clamping** -- automatic TCP MSS fix for tunnel traffic
 - **Auto-update** -- daily cron for geo list refresh
 - **IPv6 leak guard** -- IPv6 does not bypass the tunnel for VPN-policy devices
@@ -175,6 +176,20 @@ Devices must use the router as their DNS server. For iPhones: **Settings > Wi-Fi
 
 - **Custom domains** -- e.g. `example.com` (subdomains included)
 - **Custom IPs** -- e.g. `8.8.8.8` or `1.1.1.0/24`
+
+### DNS over HTTPS (DoH)
+
+The **DoH** checkbox encrypts the DNS of the whole network, not only of the tunnel: dnsmasq keeps serving the
+devices (and the domain routing), but its upstreams become local `https-dns-proxy` instances, one per DoH server
+(primary and secondary). The package is installed from Entware the first time DoH is switched on.
+
+- The switch is done by the `/jffs/scripts/dnsmasq.postconf` hook: it replaces `servers-file=` with the addon's file,
+  so neither the ISP's DNS nor the firmware's DoT (stubby, `127.0.1.1`) is used, even if DoT is switched on in the GUI.
+  Needs "Enable JFFS custom scripts and configs".
+- DNS is switched only after the clock is synced (NTP): TLS cannot be verified before that.
+- Every 2 minutes the addon sends a real DoH query to the servers (their names are resolved through the bootstrap DNS,
+  not through dnsmasq itself). Two misses in a row: back to plain DNS for now; DoH comes back when they answer again.
+- Devices that DNS Director or a router VPN client points at other DNS servers bypass dnsmasq and therefore DoH.
 
 ### IPv6
 
