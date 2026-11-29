@@ -40,7 +40,7 @@ function makeEnv(settings) {
         location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, dotPresetChanged, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, dotPresetChanged, listOpts, openListModal, closeListModal, importVpnLink, renderConns, openConnsModal, addSection, deleteSection, userSections: () => userSections, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -218,6 +218,115 @@ function makeEnv(settings) {
     assert.strictEqual(el('awg_doh_all').checked, true);
 }
 
+// --- list modes: VPN / always direct / block, update schedule
+{
+    const key = Buffer.alloc(32, 7).toString('base64');
+    let {api, ctx, el} = makeEnv({awg_geo_autoupdate: '1', awg_geosite_services: 'youtube',
+                                  awg_direct_domains: 'bank.example.ru'});
+    api.loadSettings();
+    assert.strictEqual(el('geo_update_interval').value, '1d');        // pre-2.1 "daily at 4:00"
+    assert.strictEqual(el('awg_geosite_services').value, 'youtube');
+    assert.strictEqual(el('direct_domains').value, 'bank.example.ru');
+    el('awg_privatekey').value = key; el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    el('block_urls').value = 'https://Example.org/Lists/Ads.TXT';
+    el('direct_files').value = '/jffs/Lists/Mine.txt';
+    el('block_geosite').value = 'porn';
+    el('geo_update_interval').value = '3h';
+    el('lists_via_vpn').checked = true;
+    api.saveSettings();
+    assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
+    const saved = JSON.parse(el('amng_custom').value);
+    assert.strictEqual(saved.awg_block_urls, 'https://Example.org/Lists/Ads.TXT');   // case kept
+    assert.strictEqual(saved.awg_direct_files, '/jffs/Lists/Mine.txt');
+    assert.strictEqual(saved.awg_block_geosite, 'porn');
+    assert.strictEqual(saved.awg_direct_domains, 'bank.example.ru');
+    assert.strictEqual(saved.awg_geo_update_interval, '3h');
+    assert.strictEqual(saved.awg_geo_autoupdate, '1');
+    assert.strictEqual(saved.awg_lists_via_vpn, '1');
+    const opts = api.listOpts('urls');
+    assert.strictEqual(opts.keepCase, true);
+    assert.strictEqual(opts.validate('ftp://x'), 'Нужна ссылка вида https://...');
+    assert.strictEqual(api.listOpts('files').validate('/jffs/a.txt'), '');
+    assert.match(api.listOpts('ips').validate('1.2.3'), /IPv4/);
+}
+
+// --- list modes in dialogs: one summary line per mode
+{
+    const {api, el} = makeEnv({awg_geosite_services: 'youtube,telegram', awg_geoip_services: 'telegram,discord',
+                               awg_geo_custom_domains: 'a.example.com,b.example.com', awg_block_urls: 'https://x.example/l.txt'});
+    api.loadSettings();
+    assert.strictEqual(el('list_sum_vpn').textContent, 'telegram, discord, youtube · доменов: 2');
+    assert.strictEqual(el('list_sum_direct').textContent, 'пусто');
+    assert.strictEqual(el('list_sum_block').textContent, 'ссылок: 1');
+    api.openListModal('direct');
+    assert.strictEqual(el('list_modal_direct').style.display, 'flex');
+    el('direct_domains').value = 'bank.example.ru';
+    api.openListModal('block');                       // only one dialog at a time
+    assert.strictEqual(el('list_modal_direct').style.display, 'none');
+    assert.strictEqual(el('list_sum_direct').textContent, 'доменов: 1');   // refreshed on close
+    api.closeListModal();
+    assert.strictEqual(el('list_modal_block').style.display, 'none');
+}
+
+// --- user sections: load, summary, add, delete, save
+{
+    const key = Buffer.alloc(32, 7).toString('base64');
+    let {api, ctx, el} = makeEnv({awg_sections: 'c1,c3,junk', awg_sec_c1_name: 'Банки', awg_sec_c1_mode: 'direct',
+                                  awg_sec_c1_domains: 'bank.example.ru,pay.example.ru',
+                                  awg_sec_c3_name: 'Реклама', awg_sec_c3_mode: 'block',
+                                  awg_sec_c3_urls: 'https://x.example/ads.txt'});
+    api.loadSettings();
+    assert.deepStrictEqual(api.userSections(), ['c1', 'c3']);
+    assert.strictEqual(el('sec_c1_mode').value, 'direct');
+    assert.match(el('list_rows_user').innerHTML, /Банки[\s\S]*Всегда напрямую[\s\S]*доменов: 2[\s\S]*Реклама[\s\S]*ссылок: 1/);
+    api.addSection();                                     // c4: after the highest id
+    assert.deepStrictEqual(api.userSections(), ['c1', 'c3', 'c4']);
+    assert.strictEqual(el('list_modal_c4').style.display, 'flex');
+    el('sec_c4_name').value = 'Соцсети, мои';             // separators get replaced
+    el('sec_c4_mode').value = 'vpn';
+    el('sec_c4_geosite').value = 'twitter,meta';
+    api.deleteSection('c1');
+    el('awg_privatekey').value = key; el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    api.saveSettings();
+    assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
+    const saved = JSON.parse(el('amng_custom').value);
+    assert.strictEqual(saved.awg_sections, 'c3,c4');
+    assert.strictEqual(saved.awg_sec_c4_name, 'Соцсети  мои');
+    assert.strictEqual(saved.awg_sec_c4_mode, 'vpn');
+    assert.strictEqual(saved.awg_sec_c4_geosite, 'twitter,meta');
+    assert.strictEqual(saved.awg_sec_c3_urls, 'https://x.example/ads.txt');
+    assert.strictEqual(saved.awg_sec_c1_domains, '');     // removed section cleared
+    // all removed: "none", not an empty value
+    ({api, ctx, el} = makeEnv(saved));
+    api.loadSettings();
+    api.deleteSection('c3'); api.deleteSection('c4');
+    el('awg_privatekey').value = key; el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    api.saveSettings();
+    assert.strictEqual(JSON.parse(el('amng_custom').value).awg_sections, 'none');
+}
+
+// --- per-device connection stats
+{
+    const {api, el} = makeEnv({});
+    api.renderConns({updated: 1795940000, tunnel_addr: '10.8.1.2', devices: [
+        {ip: '192.168.50.11', mac: 'AA:BB:CC:00:00:11', name: 'PS5', vpn: 0, direct: 4, vpn_bytes: 0, direct_bytes: 10, top: []},
+        {ip: '192.168.50.10', mac: 'AA:BB:CC:00:00:10', name: '<iPhone>', vpn: 3, direct: 0, vpn_bytes: 10300,
+         top: [{dst: '142.250.74.14', port: '443', proto: 'tcp', n: 2, bytes: 10300}]}]});
+    const html = el('awg_conns').innerHTML;
+    assert.ok(html.indexOf('&lt;iPhone&gt;') < html.indexOf('PS5'), 'most VPN connections first, names escaped');
+    assert.match(html, /10\.1 КБ/);
+    assert.match(html, /openConnsModal\('192\.168\.50\.10'\)/);
+    assert.doesNotMatch(html, /openConnsModal\('192\.168\.50\.11'\)/);   // nothing through the VPN
+    api.openConnsModal('192.168.50.10');
+    assert.strictEqual(el('conns_modal').style.display, 'flex');
+    assert.match(el('conns_modal_rows').innerHTML, /142\.250\.74\.14[\s\S]*443[\s\S]*tcp[\s\S]*>2<[\s\S]*10\.1 КБ/);
+    api.renderConns({updated: 1, devices: []});
+    assert.match(el('awg_conns').innerHTML, /Нет данных/);
+}
+
 // --- status badge: decided by the router (link), never by the browser clock
 {
     const {api, el} = makeEnv({});
@@ -260,4 +369,54 @@ function makeEnv(settings) {
     assert.strictEqual(api.cmpVersion('1.10.0', '1.9.9'), 1);
     assert.strictEqual(api.cmpVersion('1.7.0', '1.7.0'), 0);
 }
-console.log('page logic: all checks passed');
+// --- AmneziaVPN vpn:// shares (built like the app: Qt qCompress = 4-byte size + zlib, base64url)
+(async () => {
+    const zlib = require('zlib');
+    const key = (n) => Buffer.alloc(32, n).toString('base64');
+    const lc = {config: '[Interface]\nDNS = $PRIMARY_DNS, $SECONDARY_DNS\n', hostName: 'vpn.example.com', port: 55424,
+        client_ip: '10.8.1.2', client_priv_key: key(1), server_pub_key: key(2), psk_key: key(3),
+        allowed_ips: ['0.0.0.0/0', '::/0'], persistent_keep_alive: '25-35', mtu: '1376',
+        Jc: '4', Jmin: '10', Jmax: '50', S1: '20', S2: '30', S3: '15', S4: '12', H1: '100-200', H2: '300', H3: '400', H4: '500',
+        I1: '<b 0x01><r 8>', HeaderProtectionKey: key(4), RandomTrailers: 'on'};
+    const share = {format_version: 1, description: 'Мой сервер', hostName: 'vpn.example.com', dns1: '1.1.1.1', dns2: '1.0.0.1',
+        defaultContainer: 'amnezia-awg2',
+        containers: [{container: 'amnezia-awg2', awg: {port: '55424', protocol_version: '3.1', last_config: JSON.stringify(lc)}}]};
+    const qcompress = (obj, hint) => {
+        const body = Buffer.from(JSON.stringify(obj));
+        const head = Buffer.alloc(4); head.writeUInt32BE(hint === undefined ? body.length : hint);
+        return Buffer.concat([head, zlib.deflateSync(body)]);
+    };
+    const link = (buf, pad) => 'vpn://' + buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(pad ? /$^/ : /=+$/, '');
+
+    let {api, ctx, el} = makeEnv({});
+    assert.strictEqual(await api.importVpnLink(link(qcompress(share))), true, ctx.alerts.join());
+    assert.strictEqual(el('awg_privatekey').value, key(1));
+    assert.strictEqual(el('awg_address').value, '10.8.1.2/32');
+    assert.strictEqual(el('awg_dns').value, '1.1.1.1, 1.0.0.1');
+    assert.strictEqual(el('awg_mtu').value, '1376');
+    assert.strictEqual(el('awg_peer_pubkey').value, key(2));
+    assert.strictEqual(el('awg_peer_psk').value, key(3));
+    assert.strictEqual(el('awg_peer_endpoint').value, 'vpn.example.com:55424');
+    assert.strictEqual(el('awg_peer_keepalive').value, '25-35');
+    assert.strictEqual(el('awg_h1').value, '100-200');
+    assert.strictEqual(el('awg_s4').value, '12');
+    assert.strictEqual(el('awg_i1').value, '<b 0x01><r 8>');
+    assert.strictEqual(el('awg_header_protection_key').value, key(4));
+    assert.strictEqual(el('awg_random_trailers').value, 'on');
+    // fake size hint (as in subscription keys), padding kept, and an uncompressed payload
+    ({api, ctx, el} = makeEnv({}));
+    assert.strictEqual(await api.importVpnLink(link(qcompress(share, 255), true)), true, ctx.alerts.join());
+    assert.strictEqual(el('awg_peer_endpoint').value, 'vpn.example.com:55424');
+    ({api, ctx, el} = makeEnv({}));
+    assert.strictEqual(await api.importVpnLink(link(Buffer.from(JSON.stringify(share)))), true, ctx.alerts.join());
+    assert.strictEqual(el('awg_privatekey').value, key(1));
+    // "full access" (server admin login) and subscription keys are refused, nothing is filled in
+    ({api, ctx, el} = makeEnv({}));
+    assert.strictEqual(await api.importVpnLink(link(qcompress({hostName: 'h', userName: 'root', password: 'secret', port: 22, containers: []}))), false);
+    assert.match(ctx.alerts.pop(), /полным доступом к серверу/);
+    assert.strictEqual(el('awg_privatekey').value, '');
+    assert.strictEqual(await api.importVpnLink(link(qcompress({config_version: 2, api_config: {service_type: 'amnezia-premium'}, auth_data: {api_key: 'x'}}, 255))), false);
+    assert.match(ctx.alerts.pop(), /подписки[\s\S]*для настройки роутера/);
+    assert.strictEqual(await api.importVpnLink('vpn://!!!not-base64'), false);
+    assert.match(ctx.alerts.pop(), /Не удалось разобрать/);
+})().then(() => console.log('page logic: all checks passed'), (e) => { console.error(e); process.exit(1); });

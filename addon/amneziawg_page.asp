@@ -104,6 +104,19 @@
 .awg-chip-remove { cursor:pointer; color:#e77; font-weight:bold; line-height:1; }
 .awg-chip-remove:hover { color:#f00; }
 .awg-taglist-error { color:#f66; font-size:11px; margin-top:4px; }
+/* list mode dialogs (below the stock loading popup, z-index 9999) */
+.awg-list-modal { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.55);
+    z-index:9000; align-items:center; justify-content:center; }
+.awg-list-box { background:#2b373b; border:1px solid #55666b; border-radius:6px; width:820px; max-width:95%;
+    max-height:88vh; overflow-y:auto; box-shadow:0 4px 24px rgba(0,0,0,0.5); }
+.awg-list-head { display:flex; align-items:baseline; gap:8px; padding:10px 14px; font-weight:bold; font-size:14px;
+    border-bottom:1px solid #55666b; position:sticky; top:0; background:#2b373b; z-index:2; }
+.awg-list-subtitle { font-weight:normal; font-size:11px; color:#888; }
+.awg-list-x { margin-left:auto; cursor:pointer; font-size:22px; line-height:1; color:#ccc; }
+.awg-list-x:hover { color:#fff; }
+.awg-list-foot { display:flex; align-items:center; gap:12px; padding:10px 14px; font-size:11px; color:#888;
+    position:sticky; bottom:0; background:#2b373b; border-top:1px solid #55666b; z-index:2; }
+.awg-list-sum { color:#ccc; font-size:12px; }
 </style>
 <script>
 var custom_settings = <% get_custom_settings(); %>;
@@ -229,6 +242,73 @@ function lastLogLine(log){
     return '';
 }
 
+// ---- per-device connection stats (/user/awg_conns.htm, written by the backend
+// every minute while the tunnel runs and on request)
+var connsData = null;
+function hsize(b){
+    b = +b || 0;
+    if(b >= 1073741824) return (b / 1073741824).toFixed(1) + ' ГБ';
+    if(b >= 1048576) return (b / 1048576).toFixed(1) + ' МБ';
+    if(b >= 1024) return (b / 1024).toFixed(1) + ' КБ';
+    return b + ' Б';
+}
+function renderConns(c){
+    connsData = c;
+    var tb = document.getElementById('awg_conns');
+    if(!c || !c.devices || !c.devices.length){
+        tb.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#666;">Нет данных: статистика собирается, пока туннель запущен</td></tr>';
+    } else {
+        var devs = c.devices.slice().sort(function(a, b){ return (b.vpn - a.vpn) || (b.direct - a.direct); });
+        tb.innerHTML = devs.map(function(d){
+            return '<tr><td>' + escHtml(d.name || '—') + '</td><td>' + escHtml(d.ip) + '</td><td style="font-size:11px;">' +
+                escHtml(d.mac || '—') + '</td><td>' + d.vpn + '</td><td>' + d.direct + '</td><td>' +
+                (d.vpn_bytes ? hsize(d.vpn_bytes) : '—') + '</td><td style="text-align:center;">' +
+                (d.top && d.top.length ? '<input type="button" class="button_gen" value="Куда" style="font-size:11px; padding:2px 8px;" onclick="openConnsModal(\'' + escHtml(d.ip) + '\');">' : '') +
+                '</td></tr>';
+        }).join('');
+    }
+    var up = document.getElementById('conns_updated');
+    if(up) up.textContent = c && c.updated ? 'обновлено ' + new Date(c.updated * 1000).toLocaleTimeString() : '';
+}
+function fetchConns(cb){
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/user/awg_conns.htm?_=' + Date.now(), true);
+    xhr.timeout = 4000;
+    xhr.onload = function(){
+        var c = null;
+        if(xhr.status === 200){ try { c = JSON.parse(xhr.responseText); } catch(e){} }
+        cb(c);
+    };
+    xhr.onerror = xhr.ontimeout = function(){ cb(null); };
+    xhr.send();
+}
+// now=true: ask the router for fresh numbers (a quiet service event, no
+// popup) and re-read once the file is newer than what is shown
+function refreshConns(now){
+    if(!now){ fetchConns(renderConns); return; }
+    var since = connsData && connsData.updated || 0;
+    document.form.action_script.value = 'start_awgconns_' + Date.now().toString(36);
+    document.form.submit();
+    var tries = 0;
+    var t = setInterval(function(){
+        fetchConns(function(c){
+            if((c && c.updated > since) || ++tries >= 10){ clearInterval(t); if(c) renderConns(c); }
+        });
+    }, 1000);
+}
+function openConnsModal(ip){
+    var d = null;
+    (connsData && connsData.devices || []).forEach(function(x){ if(x.ip === ip) d = x; });
+    if(!d) return;
+    document.getElementById('conns_modal_title').textContent = 'Куда обращается ' + (d.name ? d.name + ' (' + d.ip + ')' : d.ip);
+    document.getElementById('conns_modal_rows').innerHTML = (d.top || []).map(function(t){
+        return '<tr><td>' + escHtml(t.dst) + '</td><td>' + escHtml(t.port || '—') + '</td><td>' + escHtml(t.proto) + '</td><td>' +
+            t.n + '</td><td>' + (t.bytes ? hsize(t.bytes) : '—') + '</td></tr>';
+    }).join('');
+    document.getElementById('conns_modal').style.display = 'flex';
+}
+function closeConnsModal(){ document.getElementById('conns_modal').style.display = 'none'; }
+
 function fetchStatus(cb){
     var xhr = new XMLHttpRequest();
     xhr.open('GET', '/user/awg_status.htm?_=' + Date.now(), true);
@@ -299,10 +379,10 @@ function initial(){
     loadSettings();
     refreshStatus();
     statusTimer = setInterval(refreshStatus, 5000);
-    initTagList('awg_geoip_services', {placeholder: 'Например: telegram', suggestions: function(){ return geoIpList; }});
-    initTagList('awg_geosite_services', {placeholder: 'Например: youtube', suggestions: function(){ return geoSiteList; }});
-    initTagList('geo_custom_domains', {placeholder: 'example.com'});
-    initTagList('geo_custom_ips', {placeholder: '8.8.8.8 или 1.1.1.0/24'});
+    refreshConns(false);
+    setInterval(function(){ refreshConns(false); }, 20000);
+    for(var li = 0; li < LIST_UI.length; li++) initTagList(LIST_UI[li][0], listOpts(LIST_UI[li][2]));
+    document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ closeListModal(); closeConnsModal(); } });
     checkForUpdate();
 }
 
@@ -485,11 +565,14 @@ function saveSettings(){
     if(!custom_settings.awg_doh_url2) custom_settings.awg_doh_url2 = 'none';
     if(!custom_settings.awg_dot_server2) custom_settings.awg_dot_server2 = 'none';
     custom_settings.awg_clients = serializeClients();
-    custom_settings.awg_geosite_services = document.getElementById('awg_geosite_services').value;
-    custom_settings.awg_geoip_services = document.getElementById('awg_geoip_services').value;
-    custom_settings.awg_geo_custom_domains = document.getElementById('geo_custom_domains').value;
-    custom_settings.awg_geo_custom_ips = document.getElementById('geo_custom_ips').value;
-    custom_settings.awg_geo_autoupdate = document.getElementById('geo_autoupdate').checked ? '1' : '0';
+    for(var li = 0; li < LIST_UI.length; li++){
+        var lel = document.getElementById(LIST_UI[li][0]);
+        if(lel) custom_settings[LIST_UI[li][1]] = lel.value;
+    }
+    custom_settings.awg_geo_update_interval = document.getElementById('geo_update_interval').value;
+    custom_settings.awg_geo_autoupdate = custom_settings.awg_geo_update_interval === 'off' ? '0' : '1';
+    custom_settings.awg_lists_via_vpn = document.getElementById('lists_via_vpn').checked ? '1' : '0';
+    saveUserSections();
 
     if(!confirm('Сохранить настройки?\nЕсли туннель запущен и изменились ключи, адрес или параметры обфускации, он будет перезапущен.')) return;
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
@@ -558,23 +641,205 @@ function updateGeoVisibility(){
         }
     }
     document.getElementById('geo_section').style.display = hasGeo ? '' : 'none';
+    document.getElementById('list_row_vpn').style.display = hasGeo ? '' : 'none';
+    // "always direct" only matters when something goes through the VPN
+    var anyVpn = (defPolicy !== 'direct');
+    if(!anyVpn){
+        var sel = document.querySelectorAll('.client_policy');
+        for(var j = 0; j < sel.length; j++){
+            if(sel[j].value !== 'direct'){ anyVpn = true; break; }
+        }
+    }
+    document.getElementById('list_row_direct').style.display = anyVpn ? '' : 'none';
 }
 
 // === GeoIP / GeoSite ===
 
+// List modes: element id, setting key, kind (VPN keys are the pre-2.1 ones).
+var LIST_UI = [
+    ['awg_geoip_services', 'awg_geoip_services', 'geoip'], ['awg_geosite_services', 'awg_geosite_services', 'geosite'],
+    ['geo_custom_domains', 'awg_geo_custom_domains', 'domains'], ['geo_custom_ips', 'awg_geo_custom_ips', 'ips'],
+    ['geo_urls', 'awg_geo_urls', 'urls'], ['geo_files', 'awg_geo_files', 'files']
+];
+['direct', 'block'].forEach(function(m){
+    ['geoip', 'geosite', 'domains', 'ips', 'urls', 'files'].forEach(function(k){
+        LIST_UI.push([m + '_' + k, 'awg_' + m + '_' + k, k]);
+    });
+});
+var DOMAIN_RE = /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/;
+var CIDR_RE = /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/;
+function listOpts(kind){
+    switch(kind){
+    case 'geoip': return {placeholder: 'Например: telegram', suggestions: function(){ return geoIpList; }};
+    case 'geosite': return {placeholder: 'Например: youtube', suggestions: function(){ return geoSiteList; }};
+    case 'domains': return {placeholder: 'example.com',
+        validate: function(v){ return DOMAIN_RE.test(v) ? '' : 'Неверный домен: ' + v; }};
+    case 'ips': return {placeholder: '8.8.8.8 или 1.1.1.0/24',
+        validate: function(v){ return CIDR_RE.test(v) ? '' : 'Нужен IPv4-адрес или подсеть, например 1.1.1.0/24'; }};
+    case 'urls': return {placeholder: 'https://example.com/list.txt', keepCase: true,
+        validate: function(v){ return /^https?:\/\/[^\s,]+$/.test(v) ? '' : 'Нужна ссылка вида https://...'; }};
+    default: return {placeholder: '/jffs/lists/my.txt', keepCase: true,
+        validate: function(v){ return /^\/[^\s,]+$/.test(v) ? '' : 'Нужен полный путь на роутере, например /jffs/lists/my.txt'; }};
+    }
+}
+function listModeOf(id){ return id.indexOf('direct_') === 0 ? 'direct' : (id.indexOf('block_') === 0 ? 'block' : 'vpn'); }
+
+// ---- user sections: ids c1, c2, ...; awg_sections + awg_sec_<id>_<field>
+var SECTION_KINDS = ['geoip', 'geosite', 'domains', 'ips', 'urls', 'files'];
+var SECTION_LABELS = {geoip: 'Сервисы GeoIP', geosite: 'Сервисы GeoSite', domains: 'Свои домены',
+    ips: 'Свои IP / подсети', urls: 'Списки по ссылке', files: 'Файлы на роутере'};
+var MODE_NAMES = {vpn: 'Через VPN', direct: 'Всегда напрямую', block: 'Блокировать'};
+var userSections = [];
+var removedSections = [];
+function isBuiltinSection(id){ return id === 'vpn' || id === 'direct' || id === 'block'; }
+function secId(id, f){ return 'sec_' + id + '_' + f; }
+// [element id, kind] of every list field of a section
+function sectionFields(id){
+    if(isBuiltinSection(id)){
+        return LIST_UI.filter(function(f){ return listModeOf(f[0]) === id; }).map(function(f){ return [f[0], f[2]]; });
+    }
+    return SECTION_KINDS.map(function(f){ return [secId(id, f), f]; });
+}
+function sectionModalHtml(id){
+    var src = '<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span>';
+    var rows = SECTION_KINDS.map(function(f){
+        var svc = (f === 'geoip' || f === 'geosite');
+        return '<tr><th width="35%">' + SECTION_LABELS[f] + (svc ? src : '') + '</th><td>' +
+            '<input type="text" class="input_32_table" id="' + secId(id, f) + '" style="width:95%;" maxlength="' + (svc ? 512 : 2000) + '">' +
+            (f === 'urls' ? '<div style="color:#666; font-size:11px; margin-top:3px;">Текстовые списки: по одному в строке, hosts, dnsmasq, v2fly, Clash, AdGuard, JSON sing-box. Не .srs/.mrs/.dat.</div>' : '') +
+            (f === 'files' ? '<div style="color:#666; font-size:11px; margin-top:3px;">Полный путь, например /jffs/lists/my.txt.</div>' : '') +
+            '</td></tr>';
+    }).join('');
+    var opts = ['vpn', 'direct', 'block'].map(function(m){ return '<option value="' + m + '">' + MODE_NAMES[m] + '</option>'; }).join('');
+    return '<div id="list_modal_' + id + '" class="awg-list-modal" onclick="if(event.target === this) closeListModal();"><div class="awg-list-box">' +
+        '<div class="awg-list-head"><input type="text" id="' + secId(id, 'name') + '" class="input_20_table" maxlength="32" placeholder="Название секции">' +
+        '<select id="' + secId(id, 'mode') + '" class="input_option">' + opts + '</select>' +
+        '<span class="awg-list-x" title="Закрыть" onclick="closeListModal();">&times;</span></div>' +
+        '<table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">' + rows + '</table>' +
+        '<div class="awg-list-foot"><input type="button" class="button_gen" value="Готово" onclick="closeListModal();">' +
+        '<input type="button" class="button_gen" value="Удалить секцию" onclick="deleteSection(\'' + id + '\');">' +
+        '<span>Изменения сохраняются кнопкой «Применить» на странице.</span></div></div></div>';
+}
+// Dialog for one section (in a browser) and its values.
+function buildSection(id){
+    var dom = typeof document.createElement === 'function';
+    var cont = document.getElementById('list_modals_user');
+    if(dom && cont){
+        var tmp = document.createElement('div');
+        tmp.innerHTML = sectionModalHtml(id);
+        cont.appendChild(tmp.firstChild);
+    }
+    var pre = 'awg_sec_' + id + '_';
+    setVal(secId(id, 'name'), custom_settings[pre + 'name'] || ('Секция ' + id.slice(1)));
+    var mode = custom_settings[pre + 'mode'];
+    setVal(secId(id, 'mode'), MODE_NAMES[mode] ? mode : 'vpn');
+    SECTION_KINDS.forEach(function(f){ setVal(secId(id, f), custom_settings[pre + f] || ''); });
+    if(dom && cont) SECTION_KINDS.forEach(function(f){ initTagList(secId(id, f), listOpts(f)); });
+}
+function loadUserSections(){
+    userSections = [];
+    removedSections = [];
+    String(custom_settings.awg_sections || '').split(',').forEach(function(id){
+        id = id.trim();
+        if(/^c\d+$/.test(id) && userSections.indexOf(id) < 0) userSections.push(id);
+    });
+    userSections.forEach(buildSection);
+    renderSectionRows();
+}
+function renderSectionRows(){
+    var tb = document.getElementById('list_rows_user');
+    if(!tb) return;
+    tb.innerHTML = userSections.map(function(id){
+        var mode = getVal(secId(id, 'mode')) || 'vpn';
+        return '<tr id="list_row_' + id + '"><th width="30%">' + escHtml(getVal(secId(id, 'name')) || ('Секция ' + id.slice(1))) +
+            '<br><span style="font-weight:normal; font-size:11px; color:#888;">' + (MODE_NAMES[mode] || '') + '</span></th>' +
+            '<td><span id="list_sum_' + id + '" class="awg-list-sum">' + escHtml(listSummary(id)) + '</span></td>' +
+            '<td width="110" style="text-align:center;"><input type="button" class="button_gen" value="Настроить" onclick="openListModal(\'' + id + '\');"></td></tr>';
+    }).join('');
+}
+function addSection(){
+    var n = 0;
+    userSections.concat(removedSections).forEach(function(id){ n = Math.max(n, parseInt(id.slice(1), 10) || 0); });
+    var id = 'c' + (n + 1);
+    custom_settings['awg_sec_' + id + '_name'] = 'Новая секция';
+    custom_settings['awg_sec_' + id + '_mode'] = 'direct';
+    userSections.push(id);
+    buildSection(id);
+    renderSectionRows();
+    openListModal(id);
+    var nm = document.getElementById(secId(id, 'name'));
+    if(nm && nm.select) nm.select();
+}
+function deleteSection(id){
+    if(!confirm('Удалить секцию «' + (getVal(secId(id, 'name')) || id) + '»?\nОна пропадёт после «Применить».')) return;
+    closeListModal();
+    userSections = userSections.filter(function(x){ return x !== id; });
+    removedSections.push(id);
+    var m = document.getElementById('list_modal_' + id);
+    if(m && m.parentNode) m.parentNode.removeChild(m);
+    renderSectionRows();
+}
+function saveUserSections(){
+    // "none", not "": an empty value might not reach custom_settings.txt
+    custom_settings.awg_sections = userSections.join(',') || 'none';
+    userSections.forEach(function(id){
+        var pre = 'awg_sec_' + id + '_';
+        custom_settings[pre + 'name'] = (getVal(secId(id, 'name')) || ('Секция ' + id.slice(1))).replace(/[,;]/g, ' ');
+        custom_settings[pre + 'mode'] = getVal(secId(id, 'mode')) || 'vpn';
+        SECTION_KINDS.forEach(function(f){ custom_settings[pre + f] = getVal(secId(id, f)); });
+    });
+    removedSections.forEach(function(id){
+        ['name', 'mode'].concat(SECTION_KINDS).forEach(function(f){ custom_settings['awg_sec_' + id + '_' + f] = ''; });
+    });
+}
+
+// One line per section for the compact "Lists" table.
+function listSummary(sid){
+    var svc = [], n = {domains: 0, ips: 0, urls: 0, files: 0};
+    var fields = sectionFields(sid);
+    for(var i = 0; i < fields.length; i++){
+        var v = getVal(fields[i][0]);
+        var items = v ? v.split(',').map(function(x){ return x.trim(); }).filter(function(x){ return x; }) : [];
+        if(fields[i][1] === 'geoip' || fields[i][1] === 'geosite'){
+            for(var j = 0; j < items.length; j++) if(svc.indexOf(items[j]) < 0) svc.push(items[j]);
+        } else {
+            n[fields[i][1]] += items.length;
+        }
+    }
+    var parts = [];
+    if(svc.length) parts.push(svc.slice(0, 6).join(', ') + (svc.length > 6 ? ' и ещё ' + (svc.length - 6) : ''));
+    if(n.domains) parts.push('доменов: ' + n.domains);
+    if(n.ips) parts.push('адресов: ' + n.ips);
+    if(n.urls) parts.push('ссылок: ' + n.urls);
+    if(n.files) parts.push('файлов: ' + n.files);
+    return parts.join(' · ') || 'пусто';
+}
+function updateListSummaries(){
+    ['vpn', 'direct', 'block'].forEach(function(m){
+        var el = document.getElementById('list_sum_' + m);
+        if(el) el.textContent = listSummary(m);
+    });
+    renderSectionRows();
+}
+var openListMode = '';
+function openListModal(mode){
+    closeListModal();
+    openListMode = mode;
+    document.getElementById('list_modal_' + mode).style.display = 'flex';
+}
+function closeListModal(){
+    if(openListMode) document.getElementById('list_modal_' + openListMode).style.display = 'none';
+    openListMode = '';
+    updateListSummaries();
+}
+
 function loadGeoSettings(){
-    var geosite = document.getElementById('awg_geosite_services');
-    if(geosite) geosite.value = custom_settings.awg_geosite_services || '';
-    var geoip = document.getElementById('awg_geoip_services');
-    if(geoip) geoip.value = custom_settings.awg_geoip_services || '';
-    // Свои
-    var cd = document.getElementById('geo_custom_domains');
-    if(cd) cd.value = custom_settings.awg_geo_custom_domains || '';
-    var ci = document.getElementById('geo_custom_ips');
-    if(ci) ci.value = custom_settings.awg_geo_custom_ips || '';
-    // Автообновление
-    var au = document.getElementById('geo_autoupdate');
-    if(au) au.checked = (custom_settings.awg_geo_autoupdate === '1');
+    for(var i = 0; i < LIST_UI.length; i++) setVal(LIST_UI[i][0], custom_settings[LIST_UI[i][1]] || '');
+    var iv = custom_settings.awg_geo_update_interval || (custom_settings.awg_geo_autoupdate === '1' ? '1d' : 'off');
+    document.getElementById('geo_update_interval').value = iv;
+    document.getElementById('lists_via_vpn').checked = (custom_settings.awg_lists_via_vpn === '1');
+    loadUserSections();
+    updateListSummaries();
 }
 
 function updateGeoLists(){
@@ -786,6 +1051,8 @@ function updateStatusUI(s){
         if(s.geo_cidrs > 0) infoParts.push('GeoIP-диапазонов: ' + s.geo_cidrs);
         if(s.geo_domains > 0) infoParts.push('доменов: ' + s.geo_domains);
         if(s.ipset_count > s.geo_cidrs) infoParts.push('IP из DNS: ' + (s.ipset_count - s.geo_cidrs));
+        if(s.direct_entries > 0) infoParts.push('напрямую: ' + s.direct_entries);
+        if(s.block_entries > 0) infoParts.push('блокируется: ' + s.block_entries);
         rulesEl.innerHTML = infoParts.join(' &middot; ') || 'нет активных правил';
         rulesEl.style.color = '#93E7FF';
     } else {
@@ -850,13 +1117,104 @@ function copyLog(){
 }
 
 
+// ---- AmneziaVPN vpn:// shares (the app: "Share" -> tab "Connection", format "For the
+// AmneziaVPN app"; labels from amnezia-client 5.1.1.10): vpn:// + base64url of a Qt
+// qCompress blob (4-byte size hint + zlib), or of the JSON itself. The AWG
+// config is in containers[].awg.last_config (a JSON string); the client builds
+// the tunnel from its fields (client_priv_key, client_ip, server_pub_key,
+// psk_key, hostName/port, mtu, the AWG keys), so the .conf is rebuilt from them.
+var AWG_LINK_KEYS = ['Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'S3', 'S4', 'H1', 'H2', 'H3', 'H4', 'I1', 'I2', 'I3', 'I4', 'I5',
+    'HeaderProtectionKey', 'ContentPaddingAddition', 'RekeyAfterTime', 'RekeyTimeout', 'RejectAfterTime',
+    'KeepaliveTimeout', 'MaxHandshakeAttempts', 'RandomTrailers', 'DisableCookies'];
+function decodeVpnPayload(text){
+    var t = String(text || '').trim();
+    if(t.charAt(0) === '{') return Promise.resolve(t);
+    var b64 = t.replace(/vpn:\/\//g, '').replace(/[^A-Za-z0-9_-]/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    while(b64.length % 4) b64 += '=';
+    var bin;
+    try { bin = atob(b64); } catch(e){ return Promise.reject(new Error('base64')); }
+    var bytes = new Uint8Array(bin.length);
+    for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    var raw = function(){ return new TextDecoder().decode(bytes); };
+    // the 4-byte size hint is ignored (subscription keys carry a fake one)
+    if(typeof DecompressionStream !== 'function' || bytes.length < 7 || bytes[4] !== 0x78) return Promise.resolve(raw());
+    var stream = new Blob([bytes.slice(4)]).stream().pipeThrough(new DecompressionStream('deflate'));
+    return new Response(stream).text().catch(raw);
+}
+// Amnezia JSON -> {conf, name} or {error}
+function amneziaJsonToConf(j){
+    if(!j || typeof j !== 'object') return {error: 'Это не ссылка AmneziaVPN.'};
+    if(j.userName || j.password || (j.port && +j.port > 0))
+        return {error: 'Это ссылка «Поделиться полным доступом к серверу и VPN»: в ней логин и пароль к серверу, а не настройки подключения. ' +
+            'Она не сохранена. В AmneziaVPN откройте «Поделиться» → вкладка «Соединение», формат подключения «Для приложения AmneziaVPN» и вставьте ту ссылку.'};
+    if(j.auth_data || j.api_key || j.api_config || (j.config_version && !j.containers))
+        return {error: 'Это ключ подписки Amnezia Premium / Free, а не конфигурация: роутер не может получить по нему настройки. ' +
+            'В приложении AmneziaVPN откройте подписку, раздел «Конфигурационные файлы — для настройки роутера», ' +
+            'скачайте .conf на нужную страну и импортируйте его кнопкой «Импорт конфига». ' +
+            'Ссылка vpn:// бывает только у своего сервера: в AmneziaVPN «Поделиться» → вкладка «Соединение», формат подключения «Для приложения AmneziaVPN».'};
+    if(j.format_version && +j.format_version > 1) return {error: 'Ссылка из более новой версии AmneziaVPN (format_version ' + j.format_version + ').'};
+    var conts = j.containers || [];
+    var pick = null, i;
+    for(i = 0; i < conts.length && !pick; i++) if(conts[i].container === j.defaultContainer) pick = conts[i];
+    ['amnezia-awg2', 'amnezia-awg', 'amnezia-wireguard'].forEach(function(n){
+        if(pick && (pick.awg || pick.wireguard)) return;
+        for(var k = 0; k < conts.length; k++) if(conts[k].container === n){ pick = conts[k]; break; }
+    });
+    var proto = pick && (pick.awg || pick.wireguard);
+    if(!proto) return {error: 'В ссылке нет AmneziaWG или WireGuard (возможно, это OpenVPN или XRay: роутер их не поддерживает).'};
+    if(!proto.last_config) return {error: 'В ссылке нет настроек подключения (last_config).'};
+    var lc;
+    try { lc = typeof proto.last_config === 'string' ? JSON.parse(proto.last_config) : proto.last_config; }
+    catch(e){ return {error: 'Не удалось прочитать last_config.'}; }
+    var host = lc.cascade_endpoint || lc.hostName || j.hostName;
+    var port = lc.cascade_port || lc.port || proto.port;
+    if(!lc.client_priv_key || !lc.server_pub_key || !host || !port)
+        return {error: 'В ссылке нет ключей или адреса сервера.'};
+    var addr = String(lc.client_ip || '').trim();
+    if(addr && addr.indexOf('/') < 0) addr += '/32';
+    var dns = [j.dns1, j.dns2].filter(function(d){ return d && /^\d{1,3}(\.\d{1,3}){3}$/.test(d); });
+    var L = ['[Interface]', 'PrivateKey = ' + lc.client_priv_key];
+    if(addr) L.push('Address = ' + addr);
+    if(dns.length) L.push('DNS = ' + dns.join(', '));
+    if(lc.mtu) L.push('MTU = ' + lc.mtu);
+    AWG_LINK_KEYS.forEach(function(k){
+        var v = (lc[k] !== undefined && lc[k] !== '') ? lc[k] : proto[k];
+        if(v !== undefined && v !== '' && v !== null) L.push(k + ' = ' + v);
+    });
+    L.push('', '[Peer]', 'PublicKey = ' + lc.server_pub_key);
+    if(lc.psk_key) L.push('PresharedKey = ' + lc.psk_key);
+    var allowed = lc.allowed_ips && lc.allowed_ips.length ? lc.allowed_ips : ['0.0.0.0/0', '::/0'];
+    L.push('AllowedIPs = ' + (allowed.join ? allowed.join(', ') : allowed));
+    L.push('Endpoint = ' + (String(host).indexOf(':') >= 0 ? '[' + host + ']' : host) + ':' + port);
+    if(lc.persistent_keep_alive) L.push('PersistentKeepalive = ' + lc.persistent_keep_alive);
+    var conf = L.join('\n') + '\n';
+    if(conf.indexOf('$') >= 0) return {error: 'В ссылке остались незаполненные шаблоны ($...): это не готовая конфигурация.'};
+    return {conf: conf, name: j.description || j.hostName || ''};
+}
+function importVpnLink(text){
+    if(!String(text || '').trim()){ alert('Вставьте ссылку vpn://'); return Promise.resolve(false); }
+    return decodeVpnPayload(text).then(function(json){
+        var j;
+        try { j = JSON.parse(json); } catch(e){ throw new Error('json'); }
+        var r = amneziaJsonToConf(j);
+        setVal('vpn_link', '');
+        if(r.error){ alert(r.error); return false; }
+        parseConfig(r.conf);
+        return true;
+    }).catch(function(){
+        setVal('vpn_link', '');
+        alert('Не удалось разобрать ссылку: нужна ссылка vpn:// из «Поделиться» в AmneziaVPN или файл .conf.');
+        return false;
+    });
+}
+
 function importConfig(){
     var fileInput = document.getElementById('awg_config_file');
     if(!fileInput){
         fileInput = document.createElement('input');
         fileInput.type = 'file';
         fileInput.id = 'awg_config_file';
-        fileInput.accept = '.conf,.txt';
+        fileInput.accept = '.conf,.txt,.vpn,.json';
         fileInput.style.display = 'none';
         document.body.appendChild(fileInput);
     }
@@ -864,7 +1222,12 @@ function importConfig(){
     fileInput.onchange = function(){
         if(!fileInput.files || !fileInput.files[0]) return;
         var reader = new FileReader();
-        reader.onload = function(e){ parseConfig(e.target.result); };
+        reader.onload = function(e){
+            var t = String(e.target.result || '');
+            // .vpn files and Amnezia JSON hold a vpn:// share, not a .conf
+            if(/^\s*(vpn:\/\/|\{)/.test(t) || !/\[Interface\]/i.test(t)) importVpnLink(t);
+            else parseConfig(t);
+        };
         reader.readAsText(fileInput.files[0]);
     };
     fileInput.click();
@@ -1003,8 +1366,14 @@ function initTagList(fieldId, opts){
         sugBox.style.display = 'block';
     }
     function addFromInput(){
-        var v = input.value.trim().toLowerCase().replace(/\s+/g, '');
+        var v = input.value.trim();
+        if(!opts.keepCase) v = v.toLowerCase();
+        v = v.replace(/\s+/g, '');
         if(!v) return;
+        if(opts.validate){
+            var verr = opts.validate(v);
+            if(verr){ showError(verr); return; }
+        }
         // Reject unknown names against the known catalog instead of silently
         // saving a typo (e.g. "cloldflare") that only surfaces later as a
         // buried "not cached" warning in the log.
@@ -1113,13 +1482,55 @@ function initTagList(fieldId, opts){
                 </tbody>
                 </table>
 
+                <!-- ==================== CONNECTIONS ==================== -->
+                <div class="awg-section" style="display:flex; align-items:center; justify-content:space-between;">
+                    <span>Устройства и соединения</span>
+                    <span>
+                        <span id="conns_updated" style="font-size:11px; color:#888; font-weight:normal; text-transform:none; margin-right:8px;"></span>
+                        <input type="button" class="button_gen" value="Обновить" onclick="refreshConns(true);" style="font-size:11px; padding:2px 10px; text-transform:none; font-weight:normal;">
+                    </span>
+                </div>
+                <table width="100%" border="0" cellpadding="4" cellspacing="0" class="FormTable_table" id="awg_conns_table">
+                <thead><tr>
+                    <td width="24%">Устройство</td>
+                    <td width="15%">Локальный IP</td>
+                    <td width="17%">MAC</td>
+                    <td width="11%">Через VPN</td>
+                    <td width="11%">Напрямую</td>
+                    <td width="12%">Трафик VPN</td>
+                    <td width="10%"></td>
+                </tr></thead>
+                <tbody id="awg_conns">
+                    <tr><td colspan="7" style="text-align:center; color:#666;">Нет данных: статистика собирается, пока туннель запущен</td></tr>
+                </tbody>
+                </table>
+                <div style="color:#666; font-size:11px; margin-top:4px;">
+                    Открытые соединения из таблицы соединений роутера. Видны адреса и порты, домены там не хранятся.
+                </div>
+                <div id="conns_modal" class="awg-list-modal" onclick="if(event.target === this) closeConnsModal();">
+                <div class="awg-list-box">
+                    <div class="awg-list-head"><span id="conns_modal_title">Куда обращается устройство</span>
+                        <span class="awg-list-x" title="Закрыть" onclick="closeConnsModal();">&times;</span></div>
+                    <table width="100%" border="0" cellpadding="4" cellspacing="0" class="FormTable_table">
+                    <thead><tr><td width="38%">Адрес</td><td width="14%">Порт</td><td width="14%">Протокол</td><td width="16%">Соединений</td><td width="18%">Трафик</td></tr></thead>
+                    <tbody id="conns_modal_rows"></tbody>
+                    </table>
+                    <div class="awg-list-foot"><input type="button" class="button_gen" value="Закрыть" onclick="closeConnsModal();">
+                        <span>Только соединения через VPN, до 15 адресов с наибольшим числом соединений.</span></div>
+                </div>
+                </div>
+
                 <div style="margin:15px 0 10px 0;" class="splitLine"></div>
 
                 <!-- ==================== CONFIG ==================== -->
                 <div class="awg-section">Конфигурация</div>
                 <div style="margin-bottom:8px;">
                     <input type="button" class="button_gen" value="Импорт конфига" onclick="importConfig();">
-                    <span style="color:#AAA; margin-left:10px; font-size:12px;">Загрузите .conf файл из клиента Amnezia VPN</span>
+                    <span style="color:#AAA; margin-left:10px; font-size:12px;">Файл .conf или .vpn из клиента Amnezia VPN</span>
+                    <div style="margin-top:6px;">
+                        <input type="text" class="input_32_table" id="vpn_link" style="width:60%;" placeholder="Или вставьте ссылку vpn://..." autocomplete="off">
+                        <input type="button" class="button_gen" value="Импорт ссылки" onclick="importVpnLink(getVal('vpn_link'));">
+                    </div>
                 </div>
 
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
@@ -1338,49 +1749,203 @@ function initTagList(fieldId, opts){
                     DoH-сервером, гео-маршрутизация для этого браузера не сработает: выключите эту настройку в нём.
                 </div>
 
+                </div>
+
+                <!-- ==================== LISTS (modes edited in dialogs) ==================== -->
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
-                <thead><tr><td colspan="2">GeoIP — маршрутизация по IP сервиса</td></tr></thead>
+                <thead><tr><td colspan="3">Списки</td></tr></thead>
+                <tr id="list_row_vpn">
+                    <th width="30%">Через VPN<br><span style="font-weight:normal; font-size:11px; color:#888;">для устройств с политикой «VPN (гео)»</span></th>
+                    <td><span id="list_sum_vpn" class="awg-list-sum">пусто</span></td>
+                    <td width="110" style="text-align:center;"><input type="button" class="button_gen" value="Настроить" onclick="openListModal('vpn');"></td>
+                </tr>
+                <tr id="list_row_direct">
+                    <th width="30%">Всегда напрямую<br><span style="font-weight:normal; font-size:11px; color:#888;">мимо VPN для всех устройств, в том числе «VPN (всё)»</span></th>
+                    <td><span id="list_sum_direct" class="awg-list-sum">пусто</span></td>
+                    <td width="110" style="text-align:center;"><input type="button" class="button_gen" value="Настроить" onclick="openListModal('direct');"></td>
+                </tr>
+                <tr id="list_row_block">
+                    <th width="30%">Блокировать<br><span style="font-weight:normal; font-size:11px; color:#888;">для всех, пока туннель запущен: домены не резолвятся, адреса отклоняются</span></th>
+                    <td><span id="list_sum_block" class="awg-list-sum">пусто</span></td>
+                    <td width="110" style="text-align:center;"><input type="button" class="button_gen" value="Настроить" onclick="openListModal('block');"></td>
+                </tr>
+                <tbody id="list_rows_user"></tbody>
                 <tr>
-                    <th width="35%">Списки сервисов GeoIP<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
-                    <td>
-                        <input type="text" class="input_32_table" id="awg_geoip_services" style="width:95%;" maxlength="512">
-                        <div style="color:#666; font-size:11px; margin-top:3px;">Работает без DNS — прямое сопоставление по IP. Идеально для Telegram и других мессенджеров.</div>
+                    <td colspan="3" style="text-align:left;">
+                        <input type="button" class="button_gen" value="+ Добавить секцию" onclick="addSection();">
+                        <span style="color:#888; font-size:11px; margin-left:8px;">Свои секции со своим режимом и списками, например «Банки» напрямую или «Реклама» в блок.</span>
                     </td>
                 </tr>
                 </table>
-
-                <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
-                <thead><tr><td colspan="2">GeoSite — маршрутизация по сервису / домену</td></tr></thead>
+                <div id="list_modal_vpn" class="awg-list-modal" onclick="if(event.target === this) closeListModal();">
+                <div class="awg-list-box">
+                    <div class="awg-list-head">Через VPN <span class="awg-list-subtitle">для устройств с политикой «VPN (гео)»</span>
+                        <span class="awg-list-x" title="Закрыть" onclick="closeListModal();">&times;</span></div>
+                    <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
                 <tr>
-                    <th width="35%">Списки сервисов GeoSite<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <th width="35%">Сервисы GeoIP<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
                     <td>
-                        <input type="text" class="input_32_table" id="awg_geosite_services" style="width:95%;" maxlength="512">
+                        <input type="text" class="input_32_table" id="awg_geoip_services" style="width:95%;" maxlength="512">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Работает без DNS: прямое сопоставление по IP. Подходит для Telegram и других мессенджеров.</div>
                     </td>
+                </tr>
+                <tr>
+                    <th>Сервисы GeoSite<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <td><input type="text" class="input_32_table" id="awg_geosite_services" style="width:95%;" maxlength="512"></td>
                 </tr>
                 <tr>
                     <th>Свои домены</th>
                     <td>
                         <input type="text" class="input_32_table" id="geo_custom_domains" style="width:95%;" maxlength="2000">
-                        <div style="color:#666; font-size:11px; margin-top:3px;">Резолвится через DNS → маршрутизируется через VPN</div>
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Поддомены включаются автоматически.</div>
                     </td>
                 </tr>
                 <tr>
                     <th>Свои IP / подсети</th>
+                    <td><input type="text" class="input_32_table" id="geo_custom_ips" style="width:95%;" maxlength="2000"></td>
+                </tr>
+                <tr>
+                    <th>Списки по ссылке</th>
                     <td>
-                        <input type="text" class="input_32_table" id="geo_custom_ips" style="width:95%;" maxlength="2000">
+                        <input type="text" class="input_32_table" id="geo_urls" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Текстовые списки доменов и IPv4: по одному в строке, hosts, dnsmasq, v2fly (domain:/full:), Clash (DOMAIN-SUFFIX, IP-CIDR, payload), AdGuard (||домен^), JSON rule-set sing-box. Бинарные .srs, .mrs и .dat не поддерживаются. Обновляются вместе с остальными списками.</div>
                     </td>
                 </tr>
                 <tr>
-                    <th>Автообновление списков</th>
+                    <th>Файлы на роутере</th>
                     <td>
-                        <label><input type="checkbox" id="geo_autoupdate"> Ежедневно в 4:00</label>
+                        <input type="text" class="input_32_table" id="geo_files" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Полный путь, например /jffs/lists/my.txt. Читаются при каждом применении.</div>
+                    </td>
+                </tr>
+                    </table>
+                    <div class="awg-list-foot">
+                        <input type="button" class="button_gen" value="Готово" onclick="closeListModal();">
+                        <span>Изменения сохраняются кнопкой «Применить» на странице.</span>
+                    </div>
+                </div>
+                </div>
+                <div id="list_modal_direct" class="awg-list-modal" onclick="if(event.target === this) closeListModal();">
+                <div class="awg-list-box">
+                    <div class="awg-list-head">Всегда напрямую <span class="awg-list-subtitle">мимо VPN для всех устройств, в том числе «VPN (всё)»</span>
+                        <span class="awg-list-x" title="Закрыть" onclick="closeListModal();">&times;</span></div>
+                    <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
+                <tr>
+                    <th width="35%">Сервисы GeoIP<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <td>
+                        <input type="text" class="input_32_table" id="direct_geoip" style="width:95%;" maxlength="512">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Например, сервисы, которым нужен ваш реальный IP.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Сервисы GeoSite<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <td><input type="text" class="input_32_table" id="direct_geosite" style="width:95%;" maxlength="512"></td>
+                </tr>
+                <tr>
+                    <th>Свои домены</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="direct_domains" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Поддомены включаются автоматически.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Свои IP / подсети</th>
+                    <td><input type="text" class="input_32_table" id="direct_ips" style="width:95%;" maxlength="2000"></td>
+                </tr>
+                <tr>
+                    <th>Списки по ссылке</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="direct_urls" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Текстовые списки доменов и IPv4: по одному в строке, hosts, dnsmasq, v2fly (domain:/full:), Clash (DOMAIN-SUFFIX, IP-CIDR, payload), AdGuard (||домен^), JSON rule-set sing-box. Бинарные .srs, .mrs и .dat не поддерживаются. Обновляются вместе с остальными списками.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Файлы на роутере</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="direct_files" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Полный путь, например /jffs/lists/my.txt. Читаются при каждом применении.</div>
+                    </td>
+                </tr>
+                    </table>
+                    <div class="awg-list-foot">
+                        <input type="button" class="button_gen" value="Готово" onclick="closeListModal();">
+                        <span>Изменения сохраняются кнопкой «Применить» на странице.</span>
+                    </div>
+                </div>
+                </div>
+                <div id="list_modal_block" class="awg-list-modal" onclick="if(event.target === this) closeListModal();">
+                <div class="awg-list-box">
+                    <div class="awg-list-head">Блокировать <span class="awg-list-subtitle">для всех, пока туннель запущен: домены не резолвятся, адреса отклоняются</span>
+                        <span class="awg-list-x" title="Закрыть" onclick="closeListModal();">&times;</span></div>
+                    <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
+                <tr>
+                    <th width="35%">Сервисы GeoIP<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <td>
+                        <input type="text" class="input_32_table" id="block_geoip" style="width:95%;" maxlength="512">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Адреса этих сервисов отклоняются для всех устройств.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Сервисы GeoSite<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
+                    <td><input type="text" class="input_32_table" id="block_geosite" style="width:95%;" maxlength="512"></td>
+                </tr>
+                <tr>
+                    <th>Свои домены</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="block_domains" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Поддомены включаются автоматически.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Свои IP / подсети</th>
+                    <td><input type="text" class="input_32_table" id="block_ips" style="width:95%;" maxlength="2000"></td>
+                </tr>
+                <tr>
+                    <th>Списки по ссылке</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="block_urls" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Текстовые списки доменов и IPv4: по одному в строке, hosts, dnsmasq, v2fly (domain:/full:), Clash (DOMAIN-SUFFIX, IP-CIDR, payload), AdGuard (||домен^), JSON rule-set sing-box. Бинарные .srs, .mrs и .dat не поддерживаются. Обновляются вместе с остальными списками.</div>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Файлы на роутере</th>
+                    <td>
+                        <input type="text" class="input_32_table" id="block_files" style="width:95%;" maxlength="2000">
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Полный путь, например /jffs/lists/my.txt. Читаются при каждом применении.</div>
+                    </td>
+                </tr>
+                    </table>
+                    <div class="awg-list-foot">
+                        <input type="button" class="button_gen" value="Готово" onclick="closeListModal();">
+                        <span>Изменения сохраняются кнопкой «Применить» на странице.</span>
+                    </div>
+                </div>
+                </div>
+
+                <div id="list_modals_user"></div>
+
+                <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
+                <thead><tr><td colspan="2">Обновление списков</td></tr></thead>
+                <tr>
+                    <th width="35%">Обновлять</th>
+                    <td>
+                        <select id="geo_update_interval" class="input_option">
+                            <option value="off">Вручную</option>
+                            <option value="1h">Каждый час</option>
+                            <option value="3h">Каждые 3 часа</option>
+                            <option value="12h">Каждые 12 часов</option>
+                            <option value="1d">Раз в сутки (в 4:00)</option>
+                            <option value="3d">Раз в 3 дня (в 4:00)</option>
+                        </select>
                         &nbsp;&nbsp;
                         <input type="button" class="button_gen" id="btn_geo_update" value="Обновить сейчас" onclick="updateGeoLists();">
+                        <div style="color:#666; font-size:11px; margin-top:6px;">
+                            <label><input type="checkbox" id="lists_via_vpn"> Скачивать списки через VPN</label>
+                            (если провайдер режет GitHub или сайты со списками; без туннеля качаются напрямую)
+                        </div>
                     </td>
                 </tr>
                 </table>
-
-                </div>
 
                 <!-- ==================== DoH ==================== -->
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">

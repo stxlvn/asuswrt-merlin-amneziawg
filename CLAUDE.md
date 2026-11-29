@@ -131,8 +131,31 @@ userspace operation unconditionally.
   (`INPUT -i awg0`: established only), `AWG_FWD` (QUIC reject, DoT/DoH rejects BEFORE `-o awg0 ACCEPT`, new
   connections from awg0 dropped); nat `AWG_NAT` (MASQUERADE), `AWG_DNS` (REDIRECT 53); ip6tables `AWG6`.
   Every device rule ends with its own RETURN (MARK does not stop a chain). Marks are `0x100/0x100`.
-- ipsets: `awg_geo` (selected GeoIP lists + custom IPs, rebuilt by restore into a temp set + swap), `awg_dns` and
-  `awg_dns6` (filled by dnsmasq, kept across re-applies, destroyed on stop).
+- List modes (`MODES="vpn direct block"`, keys via `mode_key`: VPN keeps the old keys awg_geoip_services,
+  awg_geosite_services, awg_geo_custom_*, plus awg_geo_urls/files; others awg_<mode>_<geoip|geosite|domains|ips|
+  urls|files>). Sources per mode: `mode_net_files` / `mode_dom_files` (allow-domains caches, `$GEO_DIR/remote/<md5>`
+  .dom/.cidr from list URLs via `list_plain` + `list_split`, router files prepared in `$RUN_DIR/local`, own entries).
+  dnsmasq_build tags every domain with its mode and keeps the strongest (block > direct > vpn): vpn -> `ipset=` awg_dns
+  (+ `server=` to the DoH proxies in VPN scope), direct -> `ipset=` awg_ddns, block -> `address=/.../` (NXDOMAIN).
+- ipsets: `awg_geo` (VPN addresses), `awg_dgeo` (direct addresses), `awg_bgeo` (blocked addresses) -- rebuilt by
+  `net_set_rebuild` (restore into a temp set + swap); `awg_dns`/`awg_dns6`, `awg_ddns`/`awg_ddns6` (filled by dnsmasq,
+  kept across re-applies, destroyed on stop). Direct = RETURN in mangle AWG before every device rule (and in AWG6);
+  block = filter AWG_BLK (FORWARD -i br+) REJECT. Direct only when some VPN policy is used, block always.
+- User sections: `awg_sections="c1,c2"` ("none" = none: an empty value might not reach custom_settings.txt) and
+  `awg_sec_<id>_name|mode|geoip|geosite|domains|ips|urls|files`. `mode_sections <mode>` = the built-in section +
+  the user's of that mode; `mode_services` / `mode_values` union their fields. The page edits every section in a
+  dialog (`list_modal_<id>`, user ones built in JS by `sectionModalHtml`).
+- vpn:// import is page-only (`importVpnLink`): strip `vpn://`, base64url (Qt skips any other char), skip the 4-byte
+  qCompress size hint (subscription keys carry a fake 0x000000ff), zlib via `DecompressionStream('deflate')`, else
+  the raw bytes are the JSON. The .conf is rebuilt from containers[].awg.last_config fields (client_priv_key,
+  client_ip, server_pub_key, psk_key, cascade_* or hostName/port, mtu, AWG keys), like the Amnezia client does.
+  Refuse "full access" (userName/password/port) and subscription keys (auth_data/api_config): their gateway API is
+  private (unpublished RSA key, captchas) -- do not build a client for it.
+- Connection stats: `conns_write` (status_refresh every minute, service event `awgconns` on demand) parses
+  /proc/net/nf_conntrack (or ip_conntrack, or `conntrack -L`): LAN source, VPN = reply dst is the awg0 address;
+  names from awg_clients, dnsmasq.leases, MACs from /proc/net/arp -> `/www/user/awg_conns.htm`.
+- List schedule: `geo_cron_set` (awg_geo_update_interval off|1h|3h|12h|1d|3d; old awg_geo_autoupdate=1 = 1d);
+  `awg_lists_via_vpn=1` makes `fetch` try `curl --interface awg0` first.
 - dnsmasq: the include is built in one awk pass; full restart only when it changed, SIGHUP when only the set is
   new, nothing otherwise. At most 300 domains are pre-resolved.
 - Web UI ops: the page sends `awg<action>_<token>`; the backend writes `$RUN_DIR/op` and the status JSON `op`

@@ -1,0 +1,11 @@
+{
+  "version": 3,
+  "rules": [
+    {
+      "domain": ["json-domain.example.com"],
+      "domain_suffix": [".json-suffix.example.com", "json-suffix2.example.com"],
+      "domain_keyword": ["jsonkeyword.example.com"],
+      "ip_cidr": ["203.0.113.64/26"]
+    }
+  ]
+}

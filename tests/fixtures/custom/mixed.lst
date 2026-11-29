@@ -1,0 +1,32 @@
+# a list mixing the formats people publish (test fixture)
+plain.example.com
+  spaced.example.com   # trailing comment
+0.0.0.0 hosts-entry.example.net
+127.0.0.1 hosts-local.example.net
+server=/dnsmasq-a.example.org/dnsmasq-b.example.org/1.1.1.1#53
+ipset=/ipset-entry.example.org/somelist
+full:full-prefix.example.io
+domain:domain-prefix.example.io
+DOMAIN-SUFFIX,clash.example.io
+*.wildcard.example.io
+198.51.100.0/24
+203.0.113.7
+not a domain at all
+localhost
+1.2.3.400
+! AdGuard / Adblock part
+||adblock-rule.example.com^
+||adblock-opts.example.com^$third-party
+@@||exception.example.com^
+[Adblock Plus 2.0]
+// a slash comment
+keyword:keyword-skipped.example.com
+regexp:^.*\.regexp-skipped\.example\.com$
+include:category-ads
+DOMAIN,clash-domain.example.io
+DOMAIN-KEYWORD,clashkeyword
+IP-CIDR,192.0.2.0/24,no-resolve
+payload:
+  - DOMAIN-SUFFIX,yaml-suffix.example.io
+  - '+.yaml-plus.example.io'
+  - "192.0.2.128/25"

@@ -44,6 +44,7 @@ AWG_BIN="$AWG_DIR/awg"
 GEO_DIR="$AWG_DIR/geo"
 DNSMASQ_AWG_CONF="$AWG_DIR/dnsmasq_awg.conf"
 STATUS_FILE="$WWW_DIR/awg_status.htm"
+CONNS_FILE="$WWW_DIR/awg_conns.htm"      # per-device connection stats for the page
 LOG_FILE="$RUN_DIR/amneziawg.log"
 DAEMON_LOG="$RUN_DIR/daemon.log"
 LOCK_DIR="$RUN_DIR/lock"
@@ -68,6 +69,10 @@ PRERESOLVE_MAX=300
 SET_GEO="awg_geo"     # GeoIP CIDRs + custom IPs, rebuilt on every apply
 SET_DNS="awg_dns"     # IPv4 answers dnsmasq got for GeoSite/custom domains
 SET_DNS6="awg_dns6"   # IPv6 answers for the same domains (IPv6 leak guard)
+SET_DGEO="awg_dgeo"   # "always direct" addresses (lists, own entries)
+SET_DDNS="awg_ddns"   # answers for "always direct" domains
+SET_DDNS6="awg_ddns6"
+SET_BGEO="awg_bgeo"   # blocked addresses (blocked domains get NXDOMAIN from dnsmasq)
 
 DOH_IPS="8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
 # Names of public DoH/DoT resolvers. While devices are redirected to the
@@ -574,12 +579,224 @@ selected_services(){ # selected_services <setting key>
     done | awk 'NF && !seen[$0]++'
 }
 
+# -------------------------------------------------------------
+# List modes (the idea of podkop's sections, without a proxy engine):
+#   vpn    -> tunnelled for "VPN (geo)" devices (and the vpn_geo default)
+#   direct -> never tunnelled: exceptions, also for "VPN (all)" devices
+#   block  -> refused: domains get NXDOMAIN, addresses are rejected
+# Precedence block > direct > vpn. Every mode takes allow-domains services
+# (GeoSite + GeoIP), own domains and addresses, list URLs and router files.
+# -------------------------------------------------------------
+MODES="vpn direct block"
+
+mode_key(){ # mode_key <mode> <geoip|geosite|domains|ips|urls|files>
+    case "$1:$2" in
+        vpn:geoip)   echo awg_geoip_services ;;
+        vpn:geosite) echo awg_geosite_services ;;
+        vpn:domains) echo awg_geo_custom_domains ;;
+        vpn:ips)     echo awg_geo_custom_ips ;;
+        vpn:*)       echo "awg_geo_$2" ;;
+        *)           echo "awg_$1_$2" ;;
+    esac
+}
+
+# Sections: the three built-in ones (ids vpn/direct/block, the keys above)
+# plus the user's own (awg_sections="c1,c2,...", each with awg_sec_<id>_name,
+# awg_sec_<id>_mode and the same six fields). A mode's sources are the union
+# of all its sections.
+user_sections(){ csv_words "$(setting awg_sections)" | tr ' ' '\n' | awk '/^c[0-9]+$/ && !seen[$0]++'; }
+
+section_mode(){ # section_mode <id>
+    case "$1" in
+        vpn|direct|block) echo "$1" ;;
+        *)
+            _sm=$(setting "awg_sec_$1_mode")
+            case "$_sm" in vpn|direct|block) echo "$_sm" ;; *) echo vpn ;; esac ;;
+    esac
+}
+
+section_key(){ # section_key <id> <field>
+    case "$1" in
+        vpn|direct|block) mode_key "$1" "$2" ;;
+        *) echo "awg_sec_$1_$2" ;;
+    esac
+}
+
+mode_sections(){ # mode_sections <mode>: the built-in section and the user's of that mode
+    echo "$1"
+    for _us in $(user_sections); do
+        [ "$(section_mode "$_us")" = "$1" ] && echo "$_us"
+    done
+}
+
+# Selected allow-domains services of every section of a mode.
+mode_services(){ # mode_services <mode> <geoip|geosite>
+    for _sec in $(mode_sections "$1"); do
+        selected_services "$(section_key "$_sec" "$2")"
+    done | awk '!seen[$0]++'
+}
+
+# Raw entries of a field over every section of a mode, one per line.
+mode_values(){ # mode_values <mode> <domains|ips|urls|files>
+    for _sec in $(mode_sections "$1"); do
+        csv_words "$(setting "$(section_key "$_sec" "$2")")" | tr ' ' '\n'
+    done | awk 'NF && !seen[$0]++'
+}
+
+mode_has_lists(){ # mode_has_lists <mode>
+    for _sec in $(mode_sections "$1"); do
+        for _mf in geoip geosite domains ips urls files; do
+            [ -n "$(setting "$(section_key "$_sec" "$_mf")" | tr -d ' ,;\r')" ] && return 0
+        done
+    done
+    return 1
+}
+
+mode_urls(){ mode_values "$1" urls | awk '/^https?:\/\/[^ ]+$/'; }
+mode_files(){ mode_values "$1" files | awk '/^\//'; }
+
+url_id(){ printf '%s' "$1" | md5sum | cut -d' ' -f1; }
+remote_base(){ echo "$GEO_DIR/remote/$(url_id "$1")"; }
+
+# Binary rule sets cannot be read on the router: sing-box .srs (starts with
+# "SRS"), mihomo .mrs, v2ray geosite.dat / geoip.dat (protobuf). All carry
+# NUL bytes, text lists never do.
+list_is_binary(){ # list_is_binary <file>
+    [ "$(head -c 3 "$1" 2>/dev/null)" = SRS ] && return 0
+    _lbt=$(tr -d '\000' < "$1" | wc -c)
+    _lba=$(wc -c < "$1")
+    [ $((_lbt)) -ne $((_lba)) ]
+}
+
+# A text list -> one entry per line. Understood:
+#  - one domain / IPv4 / CIDR per line, comments with # or //
+#  - hosts files ("0.0.0.0 example.com")
+#  - dnsmasq lines (server=/a/b/..., ipset=/a/..., address=/a/...)
+#  - v2fly rules: domain:, full: (keyword:, regexp:, include: are skipped)
+#  - Clash: DOMAIN / DOMAIN-SUFFIX / IP-CIDR lines, YAML "payload:" items,
+#    "+." and "*." wildcards (DOMAIN-KEYWORD and the like are skipped)
+#  - AdGuard / Adblock: ||example.com^ (comments ! and exceptions @@ skipped)
+#  - sing-box rule sets in source (JSON) format: domain, domain_suffix, ip_cidr
+# Keyword and regex rules cannot be expressed as dnsmasq ipset rules.
+list_plain(){ # list_plain <file>
+    if [ "$(tr -d ' \t\r\n' < "$1" | head -c 1)" = "{" ]; then
+        # JSON: every string, remembering the key it belongs to
+        awk 'BEGIN { RS = "\"" }
+            NR % 2 == 0 { tok = $0; next }
+            NR > 1 {
+                if ($0 ~ /^[ \t\r\n]*:/) key = tok
+                else if (key == "domain" || key == "domain_suffix" || key == "ip_cidr") print tok
+            }' "$1"
+        return 0
+    fi
+    awk -v q="'" '
+        { sub(/\r$/, ""); sub(/^[ \t]+/, "") }
+        /^(!|@@|\[|\/\/)/ { next }
+        { sub(/[ \t]*#.*$/, ""); sub(/[ \t]+$/, "") }
+        $0 == "" { next }
+        /^- / { sub(/^- +/, ""); gsub("^[\"" q "]|[\"" q "]$", "") }
+        /^(server|ipset|nftset|address|local)=\// { n = split($0, a, "/"); for (i = 2; i < n; i++) if (a[i] != "") print a[i]; next }
+        /^(0\.0\.0\.0|127\.0\.0\.1)[ \t]+/ { print $2; next }
+        /^\|\|/ { sub(/^\|\|/, ""); sub(/[\^$\/|].*$/, ""); print; next }
+        /^(keyword|regexp|include):/ { next }
+        /^(domain|full):/ { sub(/^[a-z]+:/, ""); print $1; next }
+        /^[A-Z][A-Z0-9-]*,/ { n = split($0, a, ","); if (a[1] == "DOMAIN" || a[1] == "DOMAIN-SUFFIX" || a[1] == "IP-CIDR") print a[2]; next }
+        { sub(/^[+*]\./, ""); print $1 }' "$1"
+}
+
+LIST_BINARY_MSG="is a binary rule set (sing-box .srs, mihomo .mrs or v2ray .dat): these cannot be read on the router, use a text list or a sing-box source .json"
+
+# <base>.dom and <base>.cidr from a list file; 1 if it had no usable entry,
+# 2 if it is a binary rule set.
+list_split(){ # list_split <file> <base>
+    list_is_binary "$1" && return 2
+    list_plain "$1" > "$2.plain"
+    filter_cidrs "$2.plain" > "$2.cidr.tmp"
+    filter_domains "$2.plain" > "$2.dom.tmp"
+    rm -f "$2.plain"
+    if [ ! -s "$2.cidr.tmp" ] && [ ! -s "$2.dom.tmp" ]; then
+        rm -f "$2.cidr.tmp" "$2.dom.tmp"
+        return 1
+    fi
+    mv -f "$2.cidr.tmp" "$2.cidr"
+    mv -f "$2.dom.tmp" "$2.dom"
+}
+
+remote_download_one(){ # remote_download_one <url>
+    _rb=$(remote_base "$1")
+    mkdir -p "${_rb%/*}"
+    fetch "$1" "$_rb.dl" || return 1
+    list_split "$_rb.dl" "$_rb"
+    case $? in
+        0) ;;
+        2) rm -f "$_rb.dl"; log_msg "ERROR: list $1 $LIST_BINARY_MSG"; return 1 ;;
+        *) rm -f "$_rb.dl"; log_msg "WARNING: list $1 downloaded but contained no domains or IPv4 addresses"; return 1 ;;
+    esac
+    rm -f "$_rb.dl"
+    echo "$1" > "$_rb.url"
+}
+
+# Router files are read on every apply (no download, no schedule).
+local_base(){ # local_base <path>: prints the prepared base, 1 if unreadable
+    [ -r "$1" ] || { log_msg "WARNING: list file $1 not found"; return 1; }
+    mkdir -p "$RUN_DIR/local"
+    _lb="$RUN_DIR/local/$(url_id "$1")"
+    list_split "$1" "$_lb"
+    case $? in
+        0) ;;
+        2) log_msg "ERROR: list file $1 $LIST_BINARY_MSG"; : > "$_lb.dom"; : > "$_lb.cidr" ;;
+        *) : > "$_lb.dom" ;;
+    esac
+    [ -f "$_lb.cidr" ] || : > "$_lb.cidr"
+    echo "$_lb"
+}
+
+# Address sources of a mode, one file per line.
+mode_net_files(){ # mode_net_files <mode>
+    for _s in $(mode_services "$1" geoip); do
+        _f=$(geoip_file "$_s")
+        if [ -s "$_f" ]; then echo "$_f"; else log_msg "WARNING: GeoIP list '$_s' is not downloaded yet"; fi
+    done
+    for _u in $(mode_urls "$1"); do
+        _rb=$(remote_base "$_u")
+        [ -s "$_rb.cidr" ] && echo "$_rb.cidr"
+    done
+    for _p in $(mode_files "$1"); do
+        _lb=$(local_base "$_p") && [ -s "$_lb.cidr" ] && echo "$_lb.cidr"
+    done
+    mode_values "$1" ips > "$RUN_DIR/$1_ips"
+    echo "$RUN_DIR/$1_ips"
+}
+
+# Domain sources of a mode, one file per line (own domains first).
+mode_dom_files(){ # mode_dom_files <mode>
+    mode_values "$1" domains > "$RUN_DIR/$1_domains"
+    echo "$RUN_DIR/$1_domains"
+    for _s in $(mode_services "$1" geosite); do
+        _f=$(geosite_file "$_s")
+        if [ -s "$_f" ]; then echo "$_f"; else log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"; fi
+    done
+    for _u in $(mode_urls "$1"); do
+        _rb=$(remote_base "$_u")
+        [ -s "$_rb.dom" ] && echo "$_rb.dom"
+    done
+    for _p in $(mode_files "$1"); do
+        _lb=$(local_base "$_p") && [ -s "$_lb.dom" ] && echo "$_lb.dom"
+    done
+}
+
 # fetch <url> <out>: three direct attempts, then one through the tunnel (the
 # ISP may throttle raw.githubusercontent.com itself). A fresh curl process
 # per attempt matters more than the wait: failures here were anycast edges
 # with a stale cache, and every new connection rolls a new edge.
 fetch(){
     _f_url=$1 _f_out=$2 _f_try=0 _f_code=""
+    # "download lists through the VPN": the tunnel first, direct as fallback
+    if [ "$(setting awg_lists_via_vpn)" = 1 ] && iface_exists; then
+        _f_code=$(curl -sL -o "$_f_out" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
+            --interface "$IFACE" --connect-timeout 10 --max-time 60 "$_f_url" 2>/dev/null)
+        [ "$_f_code" = 200 ] && [ -s "$_f_out" ] && return 0
+    fi
     while [ "$_f_try" -lt 3 ]; do
         _f_try=$((_f_try + 1))
         _f_code=$(curl -sL -o "$_f_out" -w '%{http_code}' -A "amneziawg-merlin/$AWG_VERSION" \
@@ -615,7 +832,7 @@ filter_cidrs(){
 # Keep only plausible domain names (v2fly-style ":@attr" suffixes stripped).
 filter_domains(){
     awk '{ d = tolower($0); gsub(/[ \t\r]/, "", d); sub(/:@.*$/, "", d); sub(/^\.+/, "", d) }
-        d != "" && d !~ /^#/ && d ~ /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/ { print d }' "$@"
+        d != "" && d !~ /^#/ && d ~ /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/ && d !~ /^[0-9.]+$/ { print d }' "$@"
 }
 
 geo_download_one(){ # geo_download_one geoip|geosite <svc>
@@ -652,17 +869,27 @@ geo_update(){
     GEO_LOCK_OWNED=1
 
     _jobs=""
-    for _s in $(selected_services awg_geoip_services); do
-        [ "$_mode" = missing ] && [ -s "$(geoip_file "$_s")" ] && continue
-        in_list "$_s" "$GEOIP_SERVICES" ||
-            log_msg "Geo: '$_s' is not in the built-in GeoIP list, trying anyway (typo?)"
-        _jobs="$_jobs geoip:$_s"
-    done
-    for _s in $(selected_services awg_geosite_services); do
-        [ "$_mode" = missing ] && [ -s "$(geosite_file "$_s")" ] && continue
-        in_list "$_s" "$GEOSITE_SERVICES" ||
-            log_msg "Geo: '$_s' is not in the built-in GeoSite list, trying anyway (typo?)"
-        _jobs="$_jobs geosite:$_s"
+    for _md in $MODES; do
+        for _s in $(mode_services "$_md" geoip); do
+            in_list "geoip:$_s" "$_jobs" && continue
+            [ "$_mode" = missing ] && [ -s "$(geoip_file "$_s")" ] && continue
+            in_list "$_s" "$GEOIP_SERVICES" ||
+                log_msg "Geo: '$_s' is not in the built-in GeoIP list, trying anyway (typo?)"
+            _jobs="$_jobs geoip:$_s"
+        done
+        for _s in $(mode_services "$_md" geosite); do
+            in_list "geosite:$_s" "$_jobs" && continue
+            [ "$_mode" = missing ] && [ -s "$(geosite_file "$_s")" ] && continue
+            in_list "$_s" "$GEOSITE_SERVICES" ||
+                log_msg "Geo: '$_s' is not in the built-in GeoSite list, trying anyway (typo?)"
+            _jobs="$_jobs geosite:$_s"
+        done
+        for _u in $(mode_urls "$_md"); do
+            in_list "url:$_u" "$_jobs" && continue
+            _rb=$(remote_base "$_u")
+            [ "$_mode" = missing ] && { [ -s "$_rb.dom" ] || [ -s "$_rb.cidr" ]; } && continue
+            _jobs="$_jobs url:$_u"
+        done
     done
 
     _total=0 _ok=0
@@ -673,7 +900,11 @@ geo_update(){
         for _j in $_jobs; do
             _total=$((_total + 1))
             log_msg "Geo: downloading ${_j%%:*} ${_j#*:}"
-            geo_download_one "${_j%%:*}" "${_j#*:}" && _ok=$((_ok + 1))
+            if [ "${_j%%:*}" = url ]; then
+                remote_download_one "${_j#*:}" && _ok=$((_ok + 1))
+            else
+                geo_download_one "${_j%%:*}" "${_j#*:}" && _ok=$((_ok + 1))
+            fi
             status_write
         done
         log_msg "Geo: $_ok/$_total lists downloaded"
@@ -685,7 +916,7 @@ geo_update(){
 }
 
 geo_cached_any(){
-    for _f in "$GEO_DIR"/geoip/*.cidr "$GEO_DIR"/services/*.txt; do
+    for _f in "$GEO_DIR"/geoip/*.cidr "$GEO_DIR"/services/*.txt "$GEO_DIR"/remote/*.dom "$GEO_DIR"/remote/*.cidr; do
         [ -s "$_f" ] && return 0
     done
     return 1
@@ -737,89 +968,105 @@ sets_ensure(){
     if [ "$IPV6_ON" = 1 ]; then
         set_exists "$SET_DNS6" ||
             run_ipset create "$SET_DNS6" hash:ip family inet6 hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
-        set_exists "$SET_DNS6" && SET6_OK=1
+        set_exists "$SET_DDNS6" ||
+            run_ipset create "$SET_DDNS6" hash:ip family inet6 hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
+        set_exists "$SET_DNS6" && set_exists "$SET_DDNS6" && SET6_OK=1
     fi
+    set_exists "$SET_DGEO" || run_ipset create "$SET_DGEO" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null
+    set_exists "$SET_DDNS" ||
+        run_ipset create "$SET_DDNS" hash:ip family inet hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
+    set_exists "$SET_BGEO" || run_ipset create "$SET_BGEO" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null
+    DSET_OK=0
+    set_exists "$SET_DGEO" && set_exists "$SET_DDNS" && DSET_OK=1
+    BSET_OK=0
+    set_exists "$SET_BGEO" && BSET_OK=1
 }
 
 sets_destroy(){
-    for _s in "$SET_GEO" "$SET_GEO.tmp" "$SET_DNS" "$SET_DNS6" awg_dst; do
+    for _s in "$SET_GEO" "$SET_GEO.tmp" "$SET_DNS" "$SET_DNS6" "$SET_DGEO" "$SET_DGEO.tmp" "$SET_DDNS" "$SET_DDNS6" \
+        "$SET_BGEO" "$SET_BGEO.tmp" awg_dst; do
         run_ipset destroy "$_s" 2>/dev/null
     done
 }
 
-# Rebuild awg_geo from the selected GeoIP lists + custom IPs in one
-# `ipset restore` into a temp set, then swap it in atomically.
-geo_set_rebuild(){
-    _files=""
-    for _s in $(selected_services awg_geoip_services); do
-        _f=$(geoip_file "$_s")
-        if [ -s "$_f" ]; then
-            _files="$_files $_f"
-        else
-            log_msg "WARNING: GeoIP list '$_s' is not downloaded yet"
-        fi
-    done
-    csv_words "$(setting awg_geo_custom_ips)" | tr ' ' '\n' > "$RUN_DIR/custom_ips"
-    run_ipset destroy "$SET_GEO.tmp" 2>/dev/null
-    run_ipset create "$SET_GEO.tmp" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null || return 1
-    # shellcheck disable=SC2086
-    filter_cidrs $_files "$RUN_DIR/custom_ips" | awk -v s="$SET_GEO.tmp" '!seen[$0]++ { print "add " s " " $0 }' |
+# Rebuild a hash:net set from address files in one `ipset restore` into a
+# temp set, then swap it in atomically. Prints the entry count.
+net_set_rebuild(){ # net_set_rebuild <set> <file>...
+    _nsr=$1
+    shift
+    run_ipset destroy "$_nsr.tmp" 2>/dev/null
+    run_ipset create "$_nsr.tmp" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null || { echo 0; return 1; }
+    filter_cidrs "$@" | awk -v s="$_nsr.tmp" '!seen[$0]++ { print "add " s " " $0 }' |
         run_ipset restore -! 2>/dev/null
-    run_ipset swap "$SET_GEO.tmp" "$SET_GEO" && run_ipset destroy "$SET_GEO.tmp" 2>/dev/null
-    GEO_CIDRS=$(set_count "$SET_GEO")
-    [ "${GEO_CIDRS:-0}" -ge 131072 ] && log_msg "WARNING: ipset $SET_GEO is full, some GeoIP ranges are missing"
-    return 0
+    run_ipset swap "$_nsr.tmp" "$_nsr" && run_ipset destroy "$_nsr.tmp" 2>/dev/null
+    _nsc=$(set_count "$_nsr")
+    [ "${_nsc:-0}" -ge 131072 ] && log_msg "WARNING: ipset $_nsr is full, some ranges are missing"
+    echo "${_nsc:-0}"
 }
 
 # =============================================================
 # dnsmasq (domain -> ipset)
 # =============================================================
 
-# Build the dnsmasq include from the selected GeoSite lists + custom
-# domains with a single awk pass (older versions forked 4-5 processes per
-# domain, minutes for ru_inside on a router CPU). Also writes the list of
-# domains to pre-resolve. Sets DOMAIN_COUNT.
-dnsmasq_build(){ # dnsmasq_build <out> <domains 1|0> <dns guard 1|0>
-    _files=""
-    : > "$RUN_DIR/custom_domains"
-    if [ "$2" = 1 ]; then
-        for _s in $(selected_services awg_geosite_services); do
-            _f=$(geosite_file "$_s")
-            if [ -s "$_f" ]; then
-                _files="$_files $_f"
-            else
-                log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"
-            fi
-        done
-        csv_words "$(setting awg_geo_custom_domains)" | tr ' ' '\n' > "$RUN_DIR/custom_domains"
-    fi
+# Build the dnsmasq include from the domain sources of every active mode with
+# a single awk pass (older versions forked 4-5 processes per domain, minutes
+# for ru_inside on a router CPU). A domain listed in several modes takes the
+# strongest one (block > direct > vpn). Also writes the domains to
+# pre-resolve. Sets DOMAIN_COUNT (vpn), DDOMAINS (direct), BDOMAINS (block).
+dnsmasq_build(){ # dnsmasq_build <out> "<modes>" <dns guard 1|0>
     _sets=$SET_DNS
-    [ "$SET6_OK" = 1 ] && _sets="$SET_DNS,$SET_DNS6"
+    _dsets=$SET_DDNS
+    if [ "$SET6_OK" = 1 ]; then
+        _sets="$SET_DNS,$SET_DNS6"
+        _dsets="$SET_DDNS,$SET_DDNS6"
+    fi
     # Encrypted DNS for the VPN part: these domains are asked through the
     # local DoH/DoT proxies, so the ISP neither sees them nor can answer
     # with a block-page address (which would then be routed into the tunnel).
     _srv=""
     [ -f "$DOH_VPN" ] && _srv=$(sed -n 's/^server=//p' "$DOH_SERVERS" 2>/dev/null | tr '\n' ' ')
-    # shellcheck disable=SC2086
-    DOMAIN_COUNT=$(filter_domains "$RUN_DIR/custom_domains" $_files | awk \
-        -v sets="$_sets" -v out="$1" -v pre="$PRERESOLVE_LIST" -v premax="$PRERESOLVE_MAX" -v srv="$_srv" '
-        function flush(   i) {
-            print "ipset=" line "/" sets > out
-            for (i = 1; i <= ns; i++) print "server=" line "/" s[i] > out
-            line = ""; k = 0
+    _counts=$(
+        for _md in $2; do
+            for _f in $(mode_dom_files "$_md"); do
+                filter_domains "$_f" | awk -v md="$_md" '{ print md " " $0 }'
+            done
+        done | awk -v sets="$_sets" -v dsets="$_dsets" -v out="$1" -v pre="$PRERESOLVE_LIST" \
+            -v premax="$PRERESOLVE_MAX" -v srv="$_srv" '
+        function flush(md,   i) {
+            if (md == "vpn") {
+                print "ipset=" lv "/" sets > out
+                for (i = 1; i <= ns; i++) print "server=" lv "/" s[i] > out
+                lv = ""; kv = 0
+            } else if (md == "direct") {
+                print "ipset=" ld "/" dsets > out; ld = ""; kd = 0
+            } else {
+                print "address=" lb "/" > out; lb = ""; kb = 0
+            }
         }
-        BEGIN { print "# AmneziaWG domain routing, generated" > out; line = ""; k = 0; ns = split(srv, s, " ") }
-        !seen[$0]++ {
-            n++
-            if (n <= premax) print $0 > pre
-            line = line "/" $0; k++
-            if (k == 20) flush()
+        BEGIN { ns = split(srv, s, " ") }
+        {
+            p = ($1 == "block") ? 3 : ($1 == "direct") ? 2 : 1
+            if (!($2 in pr)) { ord[++n] = $2; pr[$2] = p; m[$2] = $1 }
+            else if (p > pr[$2]) { pr[$2] = p; m[$2] = $1 }
         }
         END {
-            if (k) flush()
-            if (!n) printf "" > pre
-            print n + 0
+            print "# AmneziaWG domain routing, generated" > out
+            for (i = 1; i <= n; i++) {
+                d = ord[i]; md = m[d]
+                if (md == "vpn") { nv++; lv = lv "/" d; if (++kv == 20) flush("vpn"); if (np < premax) { print d > pre; np++ } }
+                else if (md == "direct") { nd++; ld = ld "/" d; if (++kd == 20) flush("direct") }
+                else { nb++; lb = lb "/" d; if (++kb == 20) flush("block") }
+            }
+            if (kv) flush("vpn")
+            if (kd) flush("direct")
+            if (kb) flush("block")
+            for (i = 1; i <= n && np < premax; i++) if (m[ord[i]] == "direct") { print ord[i] > pre; np++ }
+            if (!np) printf "" > pre
+            print (nv + 0) " " (nd + 0) " " (nb + 0)
         }')
+    # shellcheck disable=SC2086
+    set -- "$1" "$2" "$3" $_counts
+    DOMAIN_COUNT=${4:-0} DDOMAINS=${5:-0} BDOMAINS=${6:-0}
     [ "$3" = 1 ] && dns_guard_lines >> "$1"
     return 0
 }
@@ -894,13 +1141,11 @@ dnsmasq_restart_idle(){
 # Apply the domain rules with the least disruption: a full dnsmasq restart
 # only when its config changed; a SIGHUP (cache flush, no downtime) when the
 # config is the same but the ipset is new and needs refilling; else nothing.
-dnsmasq_sync(){ # dnsmasq_sync <domain rules 1|0> <dns guard 1|0>
+dnsmasq_sync(){ # dnsmasq_sync "<modes>" <dns guard 1|0>
     _changed=0
-    _dsd=0
-    [ "$1" = 1 ] && [ "$SET_OK" = 1 ] && _dsd=1
-    DOMAIN_COUNT=0
-    [ "$_dsd" = 1 ] || [ "$2" = 1 ] && dnsmasq_build "$DNSMASQ_AWG_CONF.new" "$_dsd" "$2"
-    if [ "${DOMAIN_COUNT:-0}" -gt 0 ] || [ "$2" = 1 ]; then
+    DOMAIN_COUNT=0 DDOMAINS=0 BDOMAINS=0
+    { [ -n "$1" ] || [ "$2" = 1 ]; } && dnsmasq_build "$DNSMASQ_AWG_CONF.new" "$1" "$2"
+    if [ $((DOMAIN_COUNT + DDOMAINS + BDOMAINS)) -gt 0 ] || [ "$2" = 1 ]; then
         if [ "$(file_hash "$DNSMASQ_AWG_CONF")" != "$(file_hash "$DNSMASQ_AWG_CONF.new")" ]; then
             mv -f "$DNSMASQ_AWG_CONF.new" "$DNSMASQ_AWG_CONF"
             _changed=1
@@ -914,7 +1159,7 @@ dnsmasq_sync(){ # dnsmasq_sync <domain rules 1|0> <dns guard 1|0>
     fi
     if [ "$_changed" = 1 ]; then
         dnsmasq_restart_idle </dev/null >/dev/null 2>&1 &
-    elif [ "${DOMAIN_COUNT:-0}" -gt 0 ] && [ "$SETS_CREATED" = 1 ]; then
+    elif [ $((DOMAIN_COUNT + DDOMAINS)) -gt 0 ] && [ "$SETS_CREATED" = 1 ]; then
         killall -HUP dnsmasq 2>/dev/null
         pre_resolve </dev/null >/dev/null 2>&1 &
     fi
@@ -1488,6 +1733,7 @@ hook(){
 fw_hooks(){ # add|del
     hook "$1" ipt  filter INPUT       I AWG_IN  -i "$IFACE"
     hook "$1" ipt  filter FORWARD     I AWG_FWD
+    hook "$1" ipt  filter FORWARD     I AWG_BLK -i br+
     hook "$1" ipt  mangle PREROUTING  A AWG     -i br+
     hook "$1" ipt  mangle FORWARD     A AWG_MSS
     hook "$1" ipt  nat    POSTROUTING I AWG_NAT -o "$IFACE"
@@ -1495,7 +1741,7 @@ fw_hooks(){ # add|del
     return 0
 }
 
-FW_CHAINS="filter:AWG_IN filter:AWG_FWD mangle:AWG mangle:AWG_GEO mangle:AWG_MSS nat:AWG_NAT"
+FW_CHAINS="filter:AWG_IN filter:AWG_FWD filter:AWG_BLK mangle:AWG mangle:AWG_GEO mangle:AWG_MSS nat:AWG_NAT"
 
 # Remove rules left behind by <= 1.6.0 (rules were added straight to the
 # built-in chains, and ip rules by source address).
@@ -1735,6 +1981,23 @@ dns_intercept_apply(){
     return 0
 }
 
+# List update schedule: off | 1h | 3h | 12h | 1d | 3d (older settings:
+# awg_geo_autoupdate=1 = daily at 04:00).
+geo_cron_set(){
+    cru d awg_geo_update 2>/dev/null
+    _gi=$(setting awg_geo_update_interval)
+    [ -z "$_gi" ] && [ "$(setting awg_geo_autoupdate)" = 1 ] && _gi=1d
+    case "$_gi" in
+        1h)  _gc="13 * * * *" ;;
+        3h)  _gc="13 */3 * * *" ;;
+        12h) _gc="13 */12 * * *" ;;
+        1d)  _gc="0 4 * * *" ;;
+        3d)  _gc="0 4 */3 * *" ;;
+        *)   return 0 ;;
+    esac
+    cru a awg_geo_update "$_gc $SELF update_geo"
+}
+
 # Build all chains from the current settings. Lock must be held.
 fw_apply(){
     ipt_init
@@ -1748,21 +2011,30 @@ fw_apply(){
     _rules=$(clients_rules)
     _need_geo=0
     { [ "$_default" = vpn_geo ] || printf '%s\n' "$_rules" | grep -q '^vpn_geo '; } && _need_geo=1
-
-    sets_ensure
-    GEO_CIDRS=0
-    [ "$SET_OK" = 1 ] || _need_geo=0
-    if [ "$_need_geo" = 1 ]; then
-        geo_set_rebuild
-    else
-        run_ipset flush "$SET_GEO" 2>/dev/null
-    fi
-
     # Whenever anything is tunnelled, LAN DNS must go through dnsmasq (the
-    # geo ipsets are filled from its answers), and DoT / well-known DoH
-    # resolvers are refused so clients fall back to plain DNS.
+    # domain ipsets are filled from its answers).
     _enforce_dns=0
     { [ "$_default" != direct ] || printf '%s\n' "$_rules" | grep -q '^vpn_'; } && _enforce_dns=1
+    # "always direct" matters only when something is tunnelled; "block" always
+    _need_direct=0
+    [ "$_enforce_dns" = 1 ] && mode_has_lists direct && _need_direct=1
+    _need_block=0
+    mode_has_lists block && _need_block=1
+
+    sets_ensure
+    GEO_CIDRS=0 DCIDRS=0 BCIDRS=0
+    [ "$SET_OK" = 1 ] || _need_geo=0
+    [ "$DSET_OK" = 1 ] || _need_direct=0
+    [ "$BSET_OK" = 1 ] || _need_block=0
+    # shellcheck disable=SC2046
+    if [ "$_need_geo" = 1 ]; then GEO_CIDRS=$(net_set_rebuild "$SET_GEO" $(mode_net_files vpn))
+    else run_ipset flush "$SET_GEO" 2>/dev/null; fi
+    # shellcheck disable=SC2046
+    if [ "$_need_direct" = 1 ]; then DCIDRS=$(net_set_rebuild "$SET_DGEO" $(mode_net_files direct))
+    else run_ipset flush "$SET_DGEO" 2>/dev/null; run_ipset flush "$SET_DDNS" 2>/dev/null; fi
+    # shellcheck disable=SC2046
+    if [ "$_need_block" = 1 ]; then BCIDRS=$(net_set_rebuild "$SET_BGEO" $(mode_net_files block))
+    else run_ipset flush "$SET_BGEO" 2>/dev/null; fi
 
     for _c in $FW_CHAINS; do chain_reset ipt "${_c%%:*}" "${_c#*:}"; done
     _mark="-j MARK --set-xmark $MARK/$MARK_MASK"
@@ -1792,6 +2064,12 @@ fw_apply(){
     ipt -t mangle -A AWG -p udp -m multiport --dports 67,68,123 -j RETURN
     _ep=$(endpoint_ip)
     is_ipv4 "$_ep" && ipt -t mangle -A AWG -d "$_ep" -j RETURN
+    # "always direct" beats every device policy, "VPN (all)" included
+    if [ "$_need_direct" = 1 ]; then
+        ipt -t mangle -A AWG -m set --match-set "$SET_DGEO" dst -j RETURN
+        ipt -t mangle -A AWG -m set --match-set "$SET_DDNS" dst -j RETURN
+    fi
+    [ "$_need_block" = 1 ] && ipt -A AWG_BLK -m set --match-set "$SET_BGEO" dst -j REJECT
 
     if [ "$_need_geo" = 1 ]; then
         # shellcheck disable=SC2086
@@ -1844,11 +2122,15 @@ EOF
     esac
     log_msg "Default policy: $_default"
 
-    fw_apply_ipv6 "$_default" "$_v6_rules" "$_need_geo"
+    fw_apply_ipv6 "$_default" "$_v6_rules" "$_need_geo" "$_need_direct"
     fw_hooks add
     rules_add
 
-    dnsmasq_sync "$_need_geo" "$_enforce_dns"
+    _modes=""
+    [ "$_need_geo" = 1 ] && _modes="vpn"
+    [ "$_need_direct" = 1 ] && _modes="$_modes direct"
+    [ "$_need_block" = 1 ] && _modes="$_modes block"
+    dnsmasq_sync "$_modes" "$_enforce_dns"
 
     # Encrypted DNS for the VPN part: "VPN (all)" devices get their own dnsmasq
     # on top of the proxies. Redirects only once it really runs.
@@ -1860,12 +2142,12 @@ EOF
     echo "$_enforce_dns" > "$DNS_ENFORCE"
     dns_intercept_apply
 
-    cru d awg_geo_update 2>/dev/null
-    if [ "$(setting awg_geo_autoupdate)" = 1 ]; then
-        cru a awg_geo_update "0 4 * * * $SELF update_geo"
-    fi
-    printf 'GEO_CIDRS=%s\nDOMAINS=%s\nDEVICES=%s\n' "${GEO_CIDRS:-0}" "${DOMAIN_COUNT:-0}" "$_devs" > "$COUNTS_FILE"
-    log_msg "Firewall applied: $_devs device rules, ${GEO_CIDRS:-0} GeoIP ranges, ${DOMAIN_COUNT:-0} domains"
+    geo_cron_set
+    printf 'GEO_CIDRS=%s\nDOMAINS=%s\nDEVICES=%s\nDIRECT_ENTRIES=%s\nBLOCK_ENTRIES=%s\n' "${GEO_CIDRS:-0}" \
+        "${DOMAIN_COUNT:-0}" "$_devs" $((DCIDRS + DDOMAINS)) $((BCIDRS + BDOMAINS)) > "$COUNTS_FILE"
+    log_msg "Firewall applied: $_devs device rules, ${GEO_CIDRS:-0} GeoIP ranges, ${DOMAIN_COUNT:-0} domains$(
+        [ "$_need_direct" = 1 ] && echo ", direct: $((DCIDRS + DDOMAINS))")$(
+        [ "$_need_block" = 1 ] && echo ", blocked: $((BCIDRS + BDOMAINS))")"
     return 0
 }
 
@@ -1874,11 +2156,12 @@ EOF
 # forwarding where IPv4 would have used the tunnel; clients then fall back
 # to IPv4 (Happy Eyeballs) and take the VPN path. Device rules can only be
 # matched by MAC here (their IPv4 address means nothing to IPv6).
-fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo>
+fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo> <need_direct>
     [ "$IPV6_ON" = 1 ] || return 0
     chain_reset ip6t filter AWG6 || return 0
     _rej="-j REJECT --reject-with icmp6-adm-prohibited"
     ip6t -A AWG6 -o br+ -j RETURN
+    [ "$4" = 1 ] && [ "$SET6_OK" = 1 ] && ip6t -A AWG6 -m set --match-set "$SET_DDNS6" dst -j RETURN
     while read -r _pol _mac; do
         [ -n "$_pol" ] || continue
         case "$_pol" in
@@ -2243,8 +2526,14 @@ do_restart(){ # do_restart [manual|auto]
 geo_ensure_background(){
     iface_exists || return 0
     _miss=0
-    for _s in $(selected_services awg_geoip_services); do [ -s "$(geoip_file "$_s")" ] || _miss=1; done
-    for _s in $(selected_services awg_geosite_services); do [ -s "$(geosite_file "$_s")" ] || _miss=1; done
+    for _md in $MODES; do
+        for _s in $(mode_services "$_md" geoip); do [ -s "$(geoip_file "$_s")" ] || _miss=1; done
+        for _s in $(mode_services "$_md" geosite); do [ -s "$(geosite_file "$_s")" ] || _miss=1; done
+        for _u in $(mode_urls "$_md"); do
+            _rb=$(remote_base "$_u")
+            [ -s "$_rb.dom" ] || [ -s "$_rb.cidr" ] || _miss=1
+        done
+    done
     [ "$_miss" = 1 ] || return 0
     log_msg "Downloading missing geo lists in the background"
     ( geo_update missing; reapply_if_running ) </dev/null >/dev/null 2>&1 &
@@ -2349,6 +2638,7 @@ do_status_refresh(){
         fi
     fi
     status_write
+    conns_write
 }
 
 # Save from the web UI. Restarts the tunnel when the WireGuard config,
@@ -2449,6 +2739,82 @@ EOF
 }
 
 # =============================================================
+# Per-device connection stats (/www/user/awg_conns.htm, JSON)
+# From the kernel's connection table: a connection goes through the tunnel
+# when its reply comes back to the tunnel address (MASQUERADE on awg0);
+# everything else from the LAN goes direct. Domains are not in that table,
+# only addresses and ports.
+# =============================================================
+
+conns_write(){
+    [ -d "$WWW_DIR" ] || return 0
+    _ct="$SYS_ROOT/proc/net/nf_conntrack"
+    [ -r "$_ct" ] || _ct="$SYS_ROOT/proc/net/ip_conntrack"
+    _ta=""
+    iface_exists && _ta=$(iface_addr4)
+    # LAN subnets (bridges) the devices live in
+    _lan=$(ip -4 route show table main scope link 2>/dev/null | awk '$1 ~ /\// { for (i = 2; i < NF; i++) if ($i == "dev" && $(i + 1) ~ /^br/) print $1 }' | tr '\n' ' ')
+    _rtr=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }')
+    {
+        # names: our device rules (ip/mac -> name), DHCP leases, ARP for MACs
+        { setting awg_clients; echo; } | tr ';' '\n' | awk -F, 'NF >= 2 && $2 != "" { print "n\t" $1 "\t" $4 "\t" $2 }'
+        [ -f "$SYS_ROOT/var/lib/misc/dnsmasq.leases" ] &&
+            awk '{ print "l\t" $3 "\t" $2 "\t" ($4 == "*" ? "" : $4) }' "$SYS_ROOT/var/lib/misc/dnsmasq.leases"
+        [ -f "$SYS_ROOT/proc/net/arp" ] && awk 'NR > 1 && $4 != "00:00:00:00:00:00" { print "a\t" $1 "\t" $4 }' "$SYS_ROOT/proc/net/arp"
+        if [ -r "$_ct" ]; then
+            awk '{ print "c\t" $0 }' "$_ct"
+        elif have conntrack; then
+            conntrack -L -f ipv4 2>/dev/null | awk '{ print "c\t" $0 }'
+        fi
+    } | awk -v ta="$_ta" -v lan="$_lan" -v rtr="$_rtr" -v now="$(date +%s)" '
+        function ip2n(ip,   o) { split(ip, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
+        function inlan(ip,   i, p, m) {
+            for (i = 1; i <= nl; i++) { split(L[i], p, "/"); m = 2 ^ (32 - p[2]); if (int(ip2n(ip) / m) == int(ip2n(p[1]) / m)) return 1 }
+            return 0
+        }
+        function esc(s) { gsub(/[\\"]/, "", s); gsub(/\t/, " ", s); return s }
+        BEGIN { nl = split(lan, L, " "); FS = "\t" }
+        $1 == "n" { if ($3 != "") nmac[toupper($3)] = $4; if ($2 != "") nip[$2] = $4; next }
+        $1 == "l" { lmac[$2] = toupper($3); if ($4 != "") lname[toupper($3)] = $4; next }
+        $1 == "a" { amac[$2] = toupper($3); next }
+        $1 == "c" {
+            n = split($2, f, " "); src = dst = dport = rsrc = rdst = proto = ""; b = 0; k = 0
+            # nf_conntrack lines start with "ipv4 2", ip_conntrack / conntrack -L ones with the protocol
+            proto = (f[1] ~ /^ipv/) ? f[3] : f[1]
+            for (i = 1; i <= n; i++) {
+                if (f[i] ~ /^src=/) { k++; if (k == 1) src = substr(f[i], 5); else rsrc = substr(f[i], 5) }
+                else if (f[i] ~ /^dst=/) { if (k == 1 && dst == "") dst = substr(f[i], 5); else if (k == 2) rdst = substr(f[i], 5) }
+                else if (f[i] ~ /^dport=/ && k == 1 && dport == "") dport = substr(f[i], 7)
+                else if (f[i] ~ /^bytes=/) b += substr(f[i], 7)
+            }
+            if (src !~ /^[0-9.]+$/ || src == rtr || !inlan(src) || inlan(dst)) next
+            via = (ta != "" && rdst == ta) ? "v" : "d"
+            if (!(src in seen)) { seen[src] = 1; dev[++nd] = src }
+            cnt[src, via]++; byt[src, via] += b
+            if (via == "v") { key = src SUBSEP dst SUBSEP dport SUBSEP proto; if (!(key in tn)) tk[src, ++ntk[src]] = key; tn[key]++; tb[key] += b }
+        }
+        END {
+            printf "{\"updated\":%d,\"tunnel_addr\":\"%s\",\"devices\":[", now, ta
+            for (d = 1; d <= nd; d++) {
+                ip = dev[d]; mac = (ip in amac) ? amac[ip] : ((ip in lmac) ? lmac[ip] : "")
+                name = (mac != "" && mac in nmac) ? nmac[mac] : ((ip in nip) ? nip[ip] : ((mac in lname) ? lname[mac] : ""))
+                printf "%s{\"ip\":\"%s\",\"mac\":\"%s\",\"name\":\"%s\",\"vpn\":%d,\"direct\":%d,\"vpn_bytes\":%d,\"direct_bytes\":%d,\"top\":[", \
+                    (d > 1 ? "," : ""), ip, mac, esc(name), cnt[ip, "v"], cnt[ip, "d"], byt[ip, "v"], byt[ip, "d"]
+                # top 15 VPN destinations by connection count (selection, lists are short)
+                m = ntk[ip] + 0; for (i = 1; i <= m; i++) used[i] = 0
+                for (t = 1; t <= 15 && t <= m; t++) {
+                    best = 0
+                    for (i = 1; i <= m; i++) if (!used[i] && (best == 0 || tn[tk[ip, i]] > tn[tk[ip, best]])) best = i
+                    used[best] = 1; split(tk[ip, best], q, SUBSEP)
+                    printf "%s{\"dst\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"n\":%d,\"bytes\":%d}", (t > 1 ? "," : ""), q[2], q[3], q[4], tn[tk[ip, best]], tb[tk[ip, best]]
+                }
+                printf "]}"
+            }
+            print "]}"
+        }' > "$CONNS_FILE.tmp" && mv -f "$CONNS_FILE.tmp" "$CONNS_FILE"
+}
+
+# =============================================================
 # Status file for the web UI (/www/user/awg_status.htm, JSON)
 # =============================================================
 
@@ -2472,7 +2838,7 @@ status_write(){
             _hs_age=-1
         fi
     fi
-    GEO_CIDRS="" DOMAINS="" DEVICES=""
+    GEO_CIDRS="" DOMAINS="" DEVICES="" DIRECT_ENTRIES="" BLOCK_ENTRIES=""
     # shellcheck disable=SC1090
     [ -f "$COUNTS_FILE" ] && . "$COUNTS_FILE"
     _dns_n=0
@@ -2496,6 +2862,8 @@ status_write(){
         printf 'r\tgeo_cidrs\t%s\n' "${GEO_CIDRS:-0}"
         printf 'r\tgeo_domains\t%s\n' "${DOMAINS:-0}"
         printf 'r\tdevice_rules\t%s\n' "${DEVICES:-0}"
+        printf 'r\tdirect_entries\t%s\n' "${DIRECT_ENTRIES:-0}"
+        printf 'r\tblock_entries\t%s\n' "${BLOCK_ENTRIES:-0}"
         printf 'r\tgeo_downloaded\t%s\n' "$_geo_dl"
         printf 'r\tautostart\t%s\n' "$([ "$(setting awg_autostart)" = 0 ] && echo false || echo true)"
         printf 'r\twanted\t%s\n' "$([ -f "$WANTED_FLAG" ] && echo true || echo false)"
@@ -2703,6 +3071,7 @@ do_service_event(){ # do_service_event <start|stop|restart> <awgxxx_token>
         awgupdategeo) op_begin "$_tok" geo;      do_update_geo;   op_end $? ;;
         awgdoupdate)  op_begin "$_tok" update;   do_update;       op_end $? ;;
         awgcheckupdate) check_update > "$WWW_DIR/awg_update.htm" ;;
+        awgconns)     conns_write; return 0 ;;
         *) return 0 ;;
     esac
     status_write

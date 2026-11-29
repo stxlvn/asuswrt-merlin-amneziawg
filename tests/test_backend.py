@@ -450,6 +450,134 @@ class TestTunnel(Base):
         self.assertIsNone(chain(r.state(), "filter", "AWG_DNSF"))
         self.assertFalse(any("853" in x for x in chain(r.state(), "filter", "AWG_FWD")))
 
+    def include(self, r):
+        return r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf"))
+
+    def test_direct_mode_beats_vpn_all(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_all", awg_direct_geosite="news",
+                             awg_direct_domains="bank.example.ru", awg_direct_ips="203.0.113.0/24"))
+        r.run("update_geo")
+        r.run("start")
+        mangle = chain(r.state(), "mangle", "AWG")
+        ret_ip = mangle.index("-m set --match-set awg_dgeo dst -j RETURN")
+        ret_dns = mangle.index("-m set --match-set awg_ddns dst -j RETURN")
+        mark = mangle.index("-j MARK --set-xmark 0x100/0x100")          # the vpn_all default
+        self.assertLess(max(ret_ip, ret_dns), mark, mangle)
+        self.assertEqual(r.state()["sets"]["awg_dgeo"]["entries"], ["203.0.113.0/24"])
+        inc = self.include(r)
+        self.assertRegex(inc, r"ipset=/bank\.example\.ru/news\.example/awg_ddns\n")
+        self.assertEqual(r.status()["direct_entries"], 3)
+        r.run("stop")
+        self.assertNotIn("awg_dgeo", r.state()["sets"])
+
+    def test_direct_lists_unused_without_vpn_policy(self):
+        r = self.started({"awg_default_policy": "direct", "awg_direct_domains": "bank.example.ru"})
+        self.assertNotIn("-m set --match-set awg_dgeo dst -j RETURN", chain(r.state(), "mangle", "AWG"))
+        self.assertEqual(r.status()["direct_entries"], 0)
+
+    def test_block_mode(self):
+        r = self.started({"awg_default_policy": "direct", "awg_block_domains": "ads.example.com, tracker.example.net",
+                          "awg_block_ips": "198.18.5.0/24"})
+        st = r.state()
+        self.assertEqual(chain(st, "filter", "AWG_BLK"), ["-m set --match-set awg_bgeo dst -j REJECT"])
+        self.assertIn("-i br+ -j AWG_BLK", st["ipt"]["filter"]["FORWARD"])
+        self.assertEqual(st["sets"]["awg_bgeo"]["entries"], ["198.18.5.0/24"])
+        self.assertIn("address=/ads.example.com/tracker.example.net/\n", self.include(r))
+        self.assertEqual(r.status()["block_entries"], 3)
+        r.run("stop")
+        self.assertNotIn("AWG_BLK", r.state()["ipt"]["filter"])
+
+    def test_mode_precedence(self):
+        r = self.started({"awg_default_policy": "vpn_geo",
+                          "awg_geo_custom_domains": "both.example.com, vpn-only.example.com, vpndirect.example.com",
+                          "awg_direct_domains": "vpndirect.example.com",
+                          "awg_block_domains": "both.example.com"})
+        inc = self.include(r)
+        self.assertIn("ipset=/vpn-only.example.com/awg_dns\n", inc)
+        self.assertIn("ipset=/vpndirect.example.com/awg_ddns\n", inc)
+        self.assertIn("address=/both.example.com/\n", inc)
+        self.assertNotRegex(inc, r"ipset=/[^\n]*both\.example\.com")
+
+    def test_user_sections_join_their_modes(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geo_custom_domains="builtin-vpn.example.com",
+                             awg_sections="c1,c2,c9,bogus",
+                             awg_sec_c1_name="Банки", awg_sec_c1_mode="direct", awg_sec_c1_domains="bank.example.ru",
+                             awg_sec_c2_name="Реклама", awg_sec_c2_mode="block", awg_sec_c2_domains="ads.example.com",
+                             awg_sec_c2_ips="198.18.7.0/24",
+                             awg_sec_c9_name="Новости", awg_sec_c9_mode="vpn", awg_sec_c9_geosite="news",
+                             awg_sec_c5_mode="block", awg_sec_c5_domains="deleted.example.com"))   # not listed
+        r.run("update_geo")
+        r.run("start")
+        inc = self.include(r)
+        self.assertRegex(inc, r"ipset=/builtin-vpn\.example\.com/news\.example/awg_dns\n")
+        self.assertIn("ipset=/bank.example.ru/awg_ddns\n", inc)
+        self.assertIn("address=/ads.example.com/\n", inc)
+        self.assertNotIn("deleted.example.com", inc)
+        self.assertEqual(r.state()["sets"]["awg_bgeo"]["entries"], ["198.18.7.0/24"])
+        self.assertIn("-m set --match-set awg_ddns dst -j RETURN", chain(r.state(), "mangle", "AWG"))
+
+    def test_remote_list_any_format(self):
+        url = "https://lists.example.org/x/main/custom/mixed.lst"   # sim: served from tests/fixtures/custom
+        r = self.router(dict(BASE, awg_default_policy="direct", awg_block_urls=url))
+        r.run("update_geo")
+        r.run("start")
+        inc = self.include(r)
+        blocked = [d for line in inc.splitlines() if line.startswith("address=") for d in line.split("/")[1:-1]]
+        for d in ["plain.example.com", "spaced.example.com", "hosts-entry.example.net", "hosts-local.example.net",
+                  "dnsmasq-a.example.org", "dnsmasq-b.example.org", "ipset-entry.example.org", "full-prefix.example.io",
+                  "domain-prefix.example.io", "clash.example.io", "wildcard.example.io",
+                  "adblock-rule.example.com", "adblock-opts.example.com", "clash-domain.example.io",
+                  "yaml-suffix.example.io", "yaml-plus.example.io"]:
+            self.assertIn(d, blocked)
+        for junk in ["localhost", "not", "1.2.3.400", "somelist", "1.1.1.1", "exception.example.com",
+                     "keyword-skipped.example.com", "category-ads", "clashkeyword", "payload:"]:
+            self.assertNotIn(junk, blocked)
+        self.assertFalse([d for d in blocked if "regexp" in d], blocked)
+        self.assertEqual(sorted(r.state()["sets"]["awg_bgeo"]["entries"]),
+                         ["192.0.2.0/24", "192.0.2.128/25", "198.51.100.0/24", "203.0.113.7"])
+
+    def test_singbox_source_json_and_binary_rule_sets(self):
+        base = "https://lists.example.org/x/main/custom/"
+        r = self.router(dict(BASE, awg_default_policy="direct",
+                             awg_block_urls=base + "singbox.json," + base + "binary.srs"))
+        r.run("update_geo", check=False)
+        self.assertIn("binary.srs is a binary rule set (sing-box .srs", r.log())
+        r.run("start")
+        inc = self.include(r)
+        self.assertIn("address=/json-domain.example.com/json-suffix.example.com/json-suffix2.example.com/\n", inc)
+        self.assertNotIn("jsonkeyword", inc)                      # domain_keyword is not a domain rule
+        self.assertEqual(r.state()["sets"]["awg_bgeo"]["entries"], ["203.0.113.64/26"])
+
+    def test_local_file_list(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_all"))
+        r.write("jffs/lists/direct.txt", "local-direct.example.com\n100.64.0.0/10\n")
+        r.set_settings(dict(BASE, awg_default_policy="vpn_all",
+                            awg_direct_files=posix(os.path.join(r.t, "jffs", "lists", "direct.txt")) + ",/nonexistent/list"))
+        r.run("start")
+        self.assertIn("ipset=/local-direct.example.com/awg_ddns\n", self.include(r))
+        self.assertEqual(r.state()["sets"]["awg_dgeo"]["entries"], ["100.64.0.0/10"])
+        self.assertIn("list file /nonexistent/list not found", r.log())
+
+    def test_update_interval(self):
+        for settings, want in [({"awg_geo_update_interval": "3h"}, "13 */3 * * *"),
+                               ({"awg_geo_autoupdate": "1"}, "0 4 * * *"),        # older setting
+                               ({"awg_geo_update_interval": "off", "awg_geo_autoupdate": "1"}, None)]:
+            r = self.started(dict(settings, awg_default_policy="vpn_geo"))
+            line = r.state()["cron"].get("awg_geo_update")
+            if want is None:
+                self.assertIsNone(line, settings)
+            else:
+                self.assertTrue(line.startswith(want + " "), (settings, line))
+
+    def test_lists_through_the_tunnel(self):
+        r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geosite_services="youtube", awg_lists_via_vpn="1"))
+        r.write("opt/amneziawg/geo/services/youtube.txt", "youtube.com\n")   # cached: no background download
+        r.run("start")
+        r.reset_calls()
+        r.run("update_geo")
+        dl = [c for c in r.calls() if c.startswith("curl") and "youtube" in c]
+        self.assertIn("--interface awg0", dl[0])
+
     def test_geoip_selection_is_honoured(self):
         r = self.router(dict(BASE, awg_default_policy="vpn_geo", awg_geoip_services="telegram"))
         geoip = os.path.join(r.p["AWG_DIR"], "geo", "geoip")
@@ -557,6 +685,47 @@ class TestTunnel(Base):
         r.run("stop")
         self.assertNotIn("awg_status", r.state()["cron"])
         self.assertEqual(r.status()["link"], "")
+
+    def test_connection_stats_per_device(self):
+        r = self.started({"awg_default_policy": "vpn_geo",
+                          "awg_clients": "192.168.50.11,PS5,direct,AA:BB:CC:00:00:11"})
+        ct = [
+            # device .10: two connections to the same address and one DNS query through the tunnel
+            "ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.10 dst=142.250.74.14 sport=50001 dport=443 packets=10 bytes=1000 "
+            "src=142.250.74.14 dst=10.8.1.2 sport=443 dport=50001 packets=12 bytes=9000 [ASSURED] mark=0 use=1",
+            "ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.10 dst=142.250.74.14 sport=50002 dport=443 packets=1 bytes=100 "
+            "src=142.250.74.14 dst=10.8.1.2 sport=443 dport=50002 packets=1 bytes=200 [ASSURED] mark=0 use=1",
+            "ipv4     2 udp      17 29 src=192.168.50.10 dst=1.1.1.1 sport=40000 dport=53 src=1.1.1.1 dst=10.8.1.2 sport=53 dport=40000 mark=0 use=1",
+            # device .11 direct (reply to the WAN address)
+            "ipv4     2 tcp      6 300 ESTABLISHED src=192.168.50.11 dst=93.184.216.34 sport=50100 dport=80 "
+            "src=93.184.216.34 dst=10.0.0.2 sport=80 dport=50100 [ASSURED] mark=0 use=1",
+            # skipped: the router itself, LAN to LAN, IPv6
+            "ipv4     2 tcp      6 300 ESTABLISHED src=192.168.50.1 dst=140.82.112.3 sport=40100 dport=443 "
+            "src=140.82.112.3 dst=10.0.0.2 sport=443 dport=40100 [ASSURED] mark=0 use=1",
+            "ipv4     2 tcp      6 300 ESTABLISHED src=192.168.50.10 dst=192.168.50.11 sport=40200 dport=8080 "
+            "src=192.168.50.11 dst=192.168.50.10 sport=8080 dport=40200 [ASSURED] mark=0 use=1",
+            "ipv6     10 tcp      6 300 ESTABLISHED src=fd00::10 dst=2606:4700::1111 sport=1 dport=443 src=2606:4700::1111 dst=fd00::10 sport=443 dport=1 mark=0 use=1",
+        ]
+        r.write("sys/proc/net/nf_conntrack", "\n".join(ct) + "\n")
+        r.write("sys/var/lib/misc/dnsmasq.leases", "1795900000 aa:bb:cc:00:00:10 192.168.50.10 iphone-misha *\n")
+        r.write("sys/proc/net/arp", "IP address       HW type     Flags       HW address            Mask     Device\n"
+                                    "192.168.50.10    0x1         0x2         aa:bb:cc:00:00:10     *        br0\n"
+                                    "192.168.50.11    0x1         0x2         aa:bb:cc:00:00:11     *        br0\n")
+        r.run("status_refresh")
+        c = json.loads(r.read(os.path.join(r.p["WWW_DIR"], "awg_conns.htm")))
+        self.assertEqual(c["tunnel_addr"], "10.8.1.2")
+        devs = {d["ip"]: d for d in c["devices"]}
+        self.assertEqual(sorted(devs), ["192.168.50.10", "192.168.50.11"])
+        d10, d11 = devs["192.168.50.10"], devs["192.168.50.11"]
+        self.assertEqual((d10["name"], d10["mac"], d10["vpn"], d10["direct"], d10["vpn_bytes"]),
+                         ("iphone-misha", "AA:BB:CC:00:00:10", 3, 0, 10300))
+        self.assertEqual(d10["top"][0], {"dst": "142.250.74.14", "port": "443", "proto": "tcp", "n": 2, "bytes": 10300})
+        self.assertEqual(d10["top"][1]["dst"], "1.1.1.1")
+        self.assertEqual((d11["name"], d11["vpn"], d11["direct"], d11["top"]), ("PS5", 0, 1, []))
+        # on demand from the page, quietly (no operation in the status)
+        os.remove(os.path.join(r.p["WWW_DIR"], "awg_conns.htm"))
+        r.run("service_event", "start", "awgconns_x1")
+        self.assertTrue(os.path.exists(os.path.join(r.p["WWW_DIR"], "awg_conns.htm")))
 
     def test_status_refresh_nudges_an_idle_tunnel(self):
         r = self.started()

@@ -172,6 +172,41 @@ Countries (curated lists from itdoginfo — [Russia](https://github.com/itdoginf
 Only selected lists are downloaded; missing ones are fetched automatically after Apply.
 Devices must use the router as their DNS server. For iPhones: **Settings > Wi-Fi > (i) > DNS > Manual > router IP only**.
 
+### Importing from AmneziaVPN
+
+"Import config" takes `.conf` and `.vpn` files, and the field next to it takes a `vpn://` link from AmneziaVPN's
+"Share" (tab "Connection", connection format "For the AmneziaVPN app"; "AmneziaWG native format" gives a `.conf`, also
+fine): it is decoded in the browser and fills the form, AmneziaWG 2.0/3.x parameters included. "Share full access to the
+server and VPN" links are refused: they carry the server's login and password. An Amnezia Premium/Free subscription
+key is not a config: in the app open the subscription, "Configuration files - for router setup", download the `.conf` for the country you want
+and import it. The app gives a server-specific `vpn://` link only for your own server; for a subscription it is the `.conf` only.
+
+### List modes
+
+- **Through the VPN** -- for "VPN (geo)" devices: their traffic to these domains and addresses is tunnelled.
+- **Always direct** -- exceptions that bypass the VPN for every device, "VPN (all)" included (banks, services that
+  need your real IP). Active while anything goes through the VPN.
+- **Block** -- for every device while the tunnel runs: domains get NXDOMAIN, addresses are rejected.
+
+Each mode takes allow-domains services, own domains and IPs, **list URLs** and **router files** (full path, read on
+every apply). Text lists of domains and IPv4 are understood: one per line, hosts files, dnsmasq lines, v2fly rules
+(`domain:`, `full:`), Clash (`DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR`, YAML `payload:`), AdGuard/Adblock
+(`||example.com^`) and sing-box source JSON rule sets (`domain`, `domain_suffix`, `ip_cidr`). Keyword and regex rules
+are skipped (dnsmasq cannot do them). Binary `.srs` (sing-box), `.mrs` (mihomo) and v2ray `geosite.dat`/`geoip.dat`
+cannot be read on the router: such a list is refused with an error in the log. A domain
+in several modes: block beats direct, direct beats VPN. Lists update on a schedule (1 h / 3 h / 12 h / 1 day /
+3 days), optionally through the tunnel.
+
+Besides the three built-in sections you can add **your own** ("+ Add section"): a name, a mode and the same lists.
+Each section's lists are edited in a dialog; the page shows a one-line summary.
+
+### Devices and connections
+
+A table under the status shows, per device, its name, local IP, MAC, open connections through the VPN and direct,
+and VPN traffic; "Where" lists the addresses it reaches through the tunnel (top 15 by connections). The data comes
+from the router's connection table (a connection goes through the VPN when its reply returns to the tunnel address),
+so it shows addresses and ports, not domains.
+
 ### Custom entries
 
 - **Custom domains** -- e.g. `example.com` (subdomains included)
