@@ -9,71 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: shellcheck (POSIX sh)
-        run: shellcheck -s sh -S warning addon/amneziawg.sh install.sh install-online.sh build.sh build-ipk.sh
-      - name: Merlin BusyBox portability
-        run: python3 tests/check_portability.py
-      - name: web page JavaScript
-        run: python3 tests/check_page.py && node tests/page_logic.js
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # dash = strict POSIX sh; busybox = what the router runs (ash + its awk/sed/grep)
-        shell: [dash, busybox]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: busybox userland
-        if: matrix.shell == 'busybox'
-        # Not busybox-static: Ubuntu builds that one as a "standalone shell"
-        # whose ash runs its own applets (ip, sleep, id...) instead of
-        # searching PATH, which bypasses every test stub. The router's ash
-        # searches PATH like this one does.
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq busybox
-          mkdir -p "$RUNNER_TEMP/bb"
-          bb=$(command -v busybox)
-          for a in $(busybox --list); do ln -sf "$bb" "$RUNNER_TEMP/bb/$a"; done
-          echo 'if command -v sleep | grep -q "^/"; then echo "PATH lookup OK"; fi' | busybox sh
-          echo "$RUNNER_TEMP/bb" >> "$GITHUB_PATH"
-          echo "AWG_TEST_SHELL=busybox sh" >> "$GITHUB_ENV"
-      - name: dash
-        if: matrix.shell == 'dash'
-        run: echo "AWG_TEST_SHELL=dash" >> "$GITHUB_ENV"
-      - name: backend tests
-        run: python3 tests/test_backend.py
-      - name: installer tests
-        run: python3 tests/test_installer.py
-
-  webui:
-    # The real page in headless Chromium against tests/webui/server.py (real backend,
-    # simulated router and httpd): status badge, save popup, DoH.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The runner's default Python (3.14) has no greenlet wheel for the pinned Playwright.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Playwright (pinned)
-        run: |
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q playwright==1.48.0
-          "$RUNNER_TEMP/venv/bin/python" -m playwright install --with-deps chromium
-      - name: browser checks
-        env:
-          AWG_TEST_SHELL: dash
-        run: '"$RUNNER_TEMP/venv/bin/python" tests/webui/test_webui.py'
-
+  # Build only: the tests run locally before a push (see CLAUDE.md, Tests).
   build:
     runs-on: ubuntu-latest
-    needs: [lint, test]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
