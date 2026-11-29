@@ -8,7 +8,7 @@
 # to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="2.0.1"
+AWG_VERSION="2.1.0"
 REPO="stxlvn/asuswrt-merlin-amneziawg"
 
 : "${ADDON_DIR:=/jffs/addons/amneziawg}"
@@ -58,9 +58,10 @@ RX_LAST="$RUN_DIR/rx_last"         # rx bytes at the last status refresh
 : "${DATA_PROBE_URL:=http://1.1.1.1/cdn-cgi/trace}"   # any HTTP answer = data flows both ways
 NO_AUTOSTART_FLAG="$SYS_ROOT/tmp/.awg_no_autostart"
 
-RT_TABLE=300
-MARK="0x100"
-MARK_MASK="0x100"
+RT_TABLE=300          # this tunnel's policy table: 300 + N (may point at the backup tunnel)
+RT_OWN=400            # this tunnel's own table: 400 + N (always its own interface)
+MARK="0x100"          # this tunnel's mark: (N + 1) << 8 for tunnel tN (tun_select)
+MARK_MASK="0xf00"     # one mark value per tunnel, up to 15
 PRIO_MARK=98
 PRIO_SRC=100
 MTU_DEFAULT=1280
@@ -115,6 +116,64 @@ DOH_PROBE="AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB"
 # (see geosite_path). Mirrored as geoIpList/geoSiteList in the web page.
 GEOIP_SERVICES="cloudflare cloudfront digitalocean discord google_meet hetzner meta ovh roblox telegram twitter"
 GEOSITE_SERVICES="cloudflare cloudfront digitalocean discord google_ai google_meet google_play hdrezka hetzner meta ovh roblox telegram tiktok twitter youtube anime block geoblock hodca news porn ru_inside ru_outside ua_inside"
+
+# =============================================================
+# Tunnels: t0 is the main one (keys awg_*, awg0, table 300, mark 0x100, the
+# paths of the single-tunnel versions); t1..t7 are extra servers (keys
+# awg_tN_*, awgN, tables 300+N / 400+N, mark (N+1)<<8), listed in
+# awg_tunnels="t1,t2" ("none" = no extra tunnels).
+# =============================================================
+
+TUN=t0
+KP=awg_
+
+tunnel_ids(){
+    echo t0
+    csv_words "$(setting awg_tunnels)" | tr ' ' '\n' | awk '/^t[1-7]$/ && !seen[$0]++'
+}
+
+# Point the per-tunnel globals at one tunnel.
+tun_select(){ # tun_select <t0..t7>
+    TUN=$1
+    _tsn=${1#t}
+    IFACE="awg$_tsn"
+    CONF="$AWG_DIR/awg$_tsn.conf"
+    IFACE_ENV="$AWG_DIR/awg$_tsn.env"
+    RT_TABLE=$((300 + _tsn))
+    RT_OWN=$((400 + _tsn))
+    MARK=$(printf '0x%x' $(((_tsn + 1) * 256)))
+    if [ "$_tsn" = 0 ]; then
+        KP=awg_ _tsf=""
+    else
+        KP="awg_t${_tsn}_" _tsf="_t$_tsn"
+    fi
+    DATA_FILE="$RUN_DIR/data$_tsf"
+    RX_LAST="$RUN_DIR/rx_last$_tsf"
+    DAEMON_LOG="$RUN_DIR/daemon$_tsf.log"
+    TSET_GEO="$SET_GEO$_tsf"
+    TSET_DNS="$SET_DNS$_tsf"
+    TSET_DNS6="$SET_DNS6$_tsf"
+}
+
+# A setting of the selected tunnel: tset privatekey = awg_privatekey (t0),
+# awg_t2_privatekey (t2).
+tset(){ setting "$KP$1"; }
+
+tun_mark(){ printf '0x%x' $(((${1#t} + 1) * 256)); }   # tun_mark <id>
+tun_up(){ ip link show "awg${1#t}" >/dev/null 2>&1; }   # tun_up <id>
+# Extra tunnels configured? (single-tunnel setups keep the old behaviour)
+have_extra_tunnels(){ [ "$(tunnel_ids | wc -l)" -gt 1 ]; }
+
+# Tunnel for "VPN (all)" devices without their own choice.
+default_tunnel(){
+    _dtt=$(setting awg_default_tunnel)
+    tunnel_ids | grep -qx "${_dtt:-t0}" && echo "${_dtt:-t0}" || echo t0
+}
+
+tun_name(){ # tun_name <id>
+    if [ "$1" = t0 ]; then _tnm=$(setting awg_tunnel_name); else _tnm=$(setting "awg_$1_name"); fi
+    echo "${_tnm:-$1}"
+}
 
 # =============================================================
 # Logging
@@ -402,15 +461,15 @@ op_end(){ # op_end <rc> [message]
 # I1-I5 are stored base64-encoded (one key per field, so each value stays
 # under Merlin's per-value limit); <2.0.0 stored all five in awg_initdata.
 initdata_field(){ # initdata_field <n>
-    _b=$(setting "awg_i$1_b64")
+    _b=$(tset "i$1_b64")
     if [ -n "$_b" ]; then
         printf '%s' "$_b" | b64_decode | tr -d '\r\n'
         return 0
     fi
     # The legacy blob only counts while no per-field key is set at all;
     # otherwise an I field cleared in the UI would come back from it.
-    [ -n "$(setting awg_i1_b64)$(setting awg_i2_b64)$(setting awg_i3_b64)$(setting awg_i4_b64)$(setting awg_i5_b64)" ] && return 0
-    _legacy=$(setting awg_initdata)
+    [ -n "$(tset i1_b64)$(tset i2_b64)$(tset i3_b64)$(tset i4_b64)$(tset i5_b64)" ] && return 0
+    _legacy=$(tset initdata)
     [ -n "$_legacy" ] || return 0
     printf '%s' "$_legacy" | b64_decode | awk -v k="I$1" '
         { line = $0; sub(/\r$/, "", line) }
@@ -425,16 +484,16 @@ gen_config(){
     _v_jmin="" _v_jmax=""
     mkdir -p "$AWG_DIR"
 
-    _privkey=$(setting awg_privatekey)
-    _pubkey=$(setting awg_peer_pubkey)
-    _psk=$(setting awg_peer_psk)
-    _endpoint=$(setting awg_peer_endpoint)
-    _allowed=$(setting awg_peer_allowedips)
-    _keepalive=$(setting awg_peer_keepalive)
-    _listen=$(setting awg_listenport)
-    _hpk=$(setting awg_header_protection_key)
-    _address=$(setting awg_address)
-    _mtu=$(setting awg_mtu)
+    _privkey=$(tset privatekey)
+    _pubkey=$(tset peer_pubkey)
+    _psk=$(tset peer_psk)
+    _endpoint=$(tset peer_endpoint)
+    _allowed=$(tset peer_allowedips)
+    _keepalive=$(tset peer_keepalive)
+    _listen=$(tset listenport)
+    _hpk=$(tset header_protection_key)
+    _address=$(tset address)
+    _mtu=$(tset mtu)
 
     if [ -z "$_privkey" ] || [ -z "$_pubkey" ] || [ -z "$_endpoint" ]; then
         log_msg "ERROR: private key, peer public key and endpoint are required"
@@ -487,7 +546,7 @@ gen_config(){
         _key=${_spec%%:*}; _rest=${_spec#*:}
         _name=${_rest%%:*}; _rest=${_rest#*:}
         _max=${_rest%%:*}; _kind=${_rest#*:}
-        _val=$(setting "awg_$_key" | tr -d ' \r')
+        _val=$(tset "$_key" | tr -d ' \r')
         [ -n "$_val" ] || continue
         case "$_kind" in
             u) is_uint "$_val" "$_max" || { log_msg "ERROR: invalid $_name: $_val"; return 1; } ;;
@@ -622,29 +681,38 @@ section_key(){ # section_key <id> <field>
     esac
 }
 
-mode_sections(){ # mode_sections <mode>: the built-in section and the user's of that mode
-    echo "$1"
-    for _us in $(user_sections); do
-        [ "$(section_mode "$_us")" = "$1" ] && echo "$_us"
+# The tunnel a VPN section sends its lists into (t0 when unset or unknown).
+section_tunnel(){ # section_tunnel <id>
+    if [ "$1" = vpn ]; then _stt=$(setting awg_geo_tunnel); else _stt=$(setting "awg_sec_$1_tunnel"); fi
+    tunnel_ids | grep -qx "${_stt:-t0}" && echo "${_stt:-t0}" || echo t0
+}
+
+# mode_sections <mode> [tunnel]: the built-in section and the user's of that
+# mode; for "vpn" with a tunnel only the sections that use that tunnel.
+mode_sections(){
+    for _sec in "$1" $(user_sections); do
+        [ "$(section_mode "$_sec")" = "$1" ] || continue
+        [ "$1" = vpn ] && [ -n "$2" ] && [ "$(section_tunnel "$_sec")" != "$2" ] && continue
+        echo "$_sec"
     done
 }
 
 # Selected allow-domains services of every section of a mode.
-mode_services(){ # mode_services <mode> <geoip|geosite>
-    for _sec in $(mode_sections "$1"); do
+mode_services(){ # mode_services <mode> <geoip|geosite> [tunnel]
+    for _sec in $(mode_sections "$1" "$3"); do
         selected_services "$(section_key "$_sec" "$2")"
     done | awk '!seen[$0]++'
 }
 
 # Raw entries of a field over every section of a mode, one per line.
-mode_values(){ # mode_values <mode> <domains|ips|urls|files>
-    for _sec in $(mode_sections "$1"); do
+mode_values(){ # mode_values <mode> <domains|ips|urls|files> [tunnel]
+    for _sec in $(mode_sections "$1" "$3"); do
         csv_words "$(setting "$(section_key "$_sec" "$2")")" | tr ' ' '\n'
     done | awk 'NF && !seen[$0]++'
 }
 
-mode_has_lists(){ # mode_has_lists <mode>
-    for _sec in $(mode_sections "$1"); do
+mode_has_lists(){ # mode_has_lists <mode> [tunnel]
+    for _sec in $(mode_sections "$1" "$2"); do
         for _mf in geoip geosite domains ips urls files; do
             [ -n "$(setting "$(section_key "$_sec" "$_mf")" | tr -d ' ,;\r')" ] && return 0
         done
@@ -652,8 +720,8 @@ mode_has_lists(){ # mode_has_lists <mode>
     return 1
 }
 
-mode_urls(){ mode_values "$1" urls | awk '/^https?:\/\/[^ ]+$/'; }
-mode_files(){ mode_values "$1" files | awk '/^\//'; }
+mode_urls(){ mode_values "$1" urls "$2" | awk '/^https?:\/\/[^ ]+$/'; }
+mode_files(){ mode_values "$1" files "$2" | awk '/^\//'; }
 
 url_id(){ printf '%s' "$1" | md5sum | cut -d' ' -f1; }
 remote_base(){ echo "$GEO_DIR/remote/$(url_id "$1")"; }
@@ -751,36 +819,36 @@ local_base(){ # local_base <path>: prints the prepared base, 1 if unreadable
     echo "$_lb"
 }
 
-# Address sources of a mode, one file per line.
-mode_net_files(){ # mode_net_files <mode>
-    for _s in $(mode_services "$1" geoip); do
+# Address sources of a mode (of one tunnel for "vpn"), one file per line.
+mode_net_files(){ # mode_net_files <mode> [tunnel]
+    for _s in $(mode_services "$1" geoip "$2"); do
         _f=$(geoip_file "$_s")
         if [ -s "$_f" ]; then echo "$_f"; else log_msg "WARNING: GeoIP list '$_s' is not downloaded yet"; fi
     done
-    for _u in $(mode_urls "$1"); do
+    for _u in $(mode_urls "$1" "$2"); do
         _rb=$(remote_base "$_u")
         [ -s "$_rb.cidr" ] && echo "$_rb.cidr"
     done
-    for _p in $(mode_files "$1"); do
+    for _p in $(mode_files "$1" "$2"); do
         _lb=$(local_base "$_p") && [ -s "$_lb.cidr" ] && echo "$_lb.cidr"
     done
-    mode_values "$1" ips > "$RUN_DIR/$1_ips"
-    echo "$RUN_DIR/$1_ips"
+    mode_values "$1" ips "$2" > "$RUN_DIR/$1${2:+_$2}_ips"
+    echo "$RUN_DIR/$1${2:+_$2}_ips"
 }
 
 # Domain sources of a mode, one file per line (own domains first).
-mode_dom_files(){ # mode_dom_files <mode>
-    mode_values "$1" domains > "$RUN_DIR/$1_domains"
-    echo "$RUN_DIR/$1_domains"
-    for _s in $(mode_services "$1" geosite); do
+mode_dom_files(){ # mode_dom_files <mode> [tunnel]
+    mode_values "$1" domains "$2" > "$RUN_DIR/$1${2:+_$2}_domains"
+    echo "$RUN_DIR/$1${2:+_$2}_domains"
+    for _s in $(mode_services "$1" geosite "$2"); do
         _f=$(geosite_file "$_s")
         if [ -s "$_f" ]; then echo "$_f"; else log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"; fi
     done
-    for _u in $(mode_urls "$1"); do
+    for _u in $(mode_urls "$1" "$2"); do
         _rb=$(remote_base "$_u")
         [ -s "$_rb.dom" ] && echo "$_rb.dom"
     done
-    for _p in $(mode_files "$1"); do
+    for _p in $(mode_files "$1" "$2"); do
         _lb=$(local_base "$_p") && [ -s "$_lb.dom" ] && echo "$_lb.dom"
     done
 }
@@ -972,6 +1040,18 @@ sets_ensure(){
             run_ipset create "$SET_DDNS6" hash:ip family inet6 hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
         set_exists "$SET_DNS6" && set_exists "$SET_DDNS6" && SET6_OK=1
     fi
+    # the VPN sets of every extra tunnel that runs
+    for _t in $(tunnel_ids); do
+        [ "$_t" = t0 ] && continue
+        tun_up "$_t" || continue
+        tun_select "$_t"
+        set_exists "$TSET_GEO" || run_ipset create "$TSET_GEO" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null
+        set_exists "$TSET_DNS" ||
+            run_ipset create "$TSET_DNS" hash:ip family inet hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
+        [ "$IPV6_ON" = 1 ] && { set_exists "$TSET_DNS6" ||
+            run_ipset create "$TSET_DNS6" hash:ip family inet6 hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null; }
+    done
+    tun_select t0
     set_exists "$SET_DGEO" || run_ipset create "$SET_DGEO" hash:net family inet hashsize 1024 maxelem 131072 2>/dev/null
     set_exists "$SET_DDNS" ||
         run_ipset create "$SET_DDNS" hash:ip family inet hashsize 1024 maxelem 65536 timeout 86400 2>/dev/null
@@ -984,7 +1064,10 @@ sets_ensure(){
 
 sets_destroy(){
     for _s in "$SET_GEO" "$SET_GEO.tmp" "$SET_DNS" "$SET_DNS6" "$SET_DGEO" "$SET_DGEO.tmp" "$SET_DDNS" "$SET_DDNS6" \
-        "$SET_BGEO" "$SET_BGEO.tmp" awg_dst; do
+        "$SET_BGEO" "$SET_BGEO.tmp" awg_dst \
+        awg_geo_t1 awg_geo_t2 awg_geo_t3 awg_geo_t4 awg_geo_t5 awg_geo_t6 awg_geo_t7 \
+        awg_dns_t1 awg_dns_t2 awg_dns_t3 awg_dns_t4 awg_dns_t5 awg_dns_t6 awg_dns_t7 \
+        awg_dns6_t1 awg_dns6_t2 awg_dns6_t3 awg_dns6_t4 awg_dns6_t5 awg_dns6_t6 awg_dns6_t7; do
         run_ipset destroy "$_s" 2>/dev/null
     done
 }
@@ -1013,13 +1096,21 @@ net_set_rebuild(){ # net_set_rebuild <set> <file>...
 # for ru_inside on a router CPU). A domain listed in several modes takes the
 # strongest one (block > direct > vpn). Also writes the domains to
 # pre-resolve. Sets DOMAIN_COUNT (vpn), DDOMAINS (direct), BDOMAINS (block).
-dnsmasq_build(){ # dnsmasq_build <out> "<modes>" <dns guard 1|0>
-    _sets=$SET_DNS
+dnsmasq_build(){ # dnsmasq_build <out> "<modes: vpn:tN direct block>" <dns guard 1|0>
+    # tag -> its ipsets: vpn:tN -> that tunnel's awg_dns[_tN](+6), direct -> awg_ddns(+6)
     _dsets=$SET_DDNS
-    if [ "$SET6_OK" = 1 ]; then
-        _sets="$SET_DNS,$SET_DNS6"
-        _dsets="$SET_DDNS,$SET_DDNS6"
-    fi
+    [ "$SET6_OK" = 1 ] && _dsets="$SET_DDNS,$SET_DDNS6"
+    _map="direct=$_dsets"
+    for _md in $2; do
+        case "$_md" in
+            vpn:*)
+                tun_select "${_md#vpn:}"
+                _ts=$TSET_DNS
+                [ "$SET6_OK" = 1 ] && _ts="$TSET_DNS,$TSET_DNS6"
+                _map="$_map $_md=$_ts" ;;
+        esac
+    done
+    tun_select t0
     # Encrypted DNS for the VPN part: these domains are asked through the
     # local DoH/DoT proxies, so the ISP neither sees them nor can answer
     # with a block-page address (which would then be routed into the tunnel).
@@ -1027,23 +1118,30 @@ dnsmasq_build(){ # dnsmasq_build <out> "<modes>" <dns guard 1|0>
     [ -f "$DOH_VPN" ] && _srv=$(sed -n 's/^server=//p' "$DOH_SERVERS" 2>/dev/null | tr '\n' ' ')
     _counts=$(
         for _md in $2; do
-            for _f in $(mode_dom_files "$_md"); do
+            case "$_md" in
+                vpn:*) _df=$(mode_dom_files vpn "${_md#vpn:}") ;;
+                *)     _df=$(mode_dom_files "$_md") ;;
+            esac
+            for _f in $_df; do
                 filter_domains "$_f" | awk -v md="$_md" '{ print md " " $0 }'
             done
-        done | awk -v sets="$_sets" -v dsets="$_dsets" -v out="$1" -v pre="$PRERESOLVE_LIST" \
+        done | awk -v map="$_map" -v out="$1" -v pre="$PRERESOLVE_LIST" \
             -v premax="$PRERESOLVE_MAX" -v srv="$_srv" '
-        function flush(md,   i) {
-            if (md == "vpn") {
-                print "ipset=" lv "/" sets > out
-                for (i = 1; i <= ns; i++) print "server=" lv "/" s[i] > out
-                lv = ""; kv = 0
-            } else if (md == "direct") {
-                print "ipset=" ld "/" dsets > out; ld = ""; kd = 0
-            } else {
-                print "address=" lb "/" > out; lb = ""; kb = 0
+        # one line buffer per tag; the first tag listing a domain at the
+        # strongest level wins (block > direct > vpn, tunnels in setting order)
+        function flush(t,   i) {
+            if (t == "block") print "address=" buf[t] "/" > out
+            else {
+                print "ipset=" buf[t] "/" sets[t] > out
+                if (t ~ /^vpn/) for (i = 1; i <= ns; i++) print "server=" buf[t] "/" s[i] > out
             }
+            buf[t] = ""; k[t] = 0
         }
-        BEGIN { ns = split(srv, s, " ") }
+        BEGIN {
+            ns = split(srv, s, " ")
+            nm = split(map, mp, " ")
+            for (i = 1; i <= nm; i++) { e = index(mp[i], "="); sets[substr(mp[i], 1, e - 1)] = substr(mp[i], e + 1) }
+        }
         {
             p = ($1 == "block") ? 3 : ($1 == "direct") ? 2 : 1
             if (!($2 in pr)) { ord[++n] = $2; pr[$2] = p; m[$2] = $1 }
@@ -1052,14 +1150,15 @@ dnsmasq_build(){ # dnsmasq_build <out> "<modes>" <dns guard 1|0>
         END {
             print "# AmneziaWG domain routing, generated" > out
             for (i = 1; i <= n; i++) {
-                d = ord[i]; md = m[d]
-                if (md == "vpn") { nv++; lv = lv "/" d; if (++kv == 20) flush("vpn"); if (np < premax) { print d > pre; np++ } }
-                else if (md == "direct") { nd++; ld = ld "/" d; if (++kd == 20) flush("direct") }
-                else { nb++; lb = lb "/" d; if (++kb == 20) flush("block") }
+                d = ord[i]; t = m[d]
+                if (!(t in seen)) { seen[t] = 1; tags[++ntag] = t }
+                if (t ~ /^vpn/) { nv++; if (np < premax) { print d > pre; np++ } }
+                else if (t == "direct") nd++
+                else nb++
+                buf[t] = buf[t] "/" d
+                if (++k[t] == 20) flush(t)
             }
-            if (kv) flush("vpn")
-            if (kd) flush("direct")
-            if (kb) flush("block")
+            for (i = 1; i <= ntag; i++) if (k[tags[i]]) flush(tags[i])
             for (i = 1; i <= n && np < premax; i++) if (m[ord[i]] == "direct") { print ord[i] > pre; np++ }
             if (!np) printf "" > pre
             print (nv + 0) " " (nd + 0) " " (nb + 0)
@@ -1731,12 +1830,12 @@ hook(){
 }
 
 fw_hooks(){ # add|del
-    hook "$1" ipt  filter INPUT       I AWG_IN  -i "$IFACE"
+    hook "$1" ipt  filter INPUT       I AWG_IN  -i awg+
     hook "$1" ipt  filter FORWARD     I AWG_FWD
     hook "$1" ipt  filter FORWARD     I AWG_BLK -i br+
     hook "$1" ipt  mangle PREROUTING  A AWG     -i br+
     hook "$1" ipt  mangle FORWARD     A AWG_MSS
-    hook "$1" ipt  nat    POSTROUTING I AWG_NAT -o "$IFACE"
+    hook "$1" ipt  nat    POSTROUTING I AWG_NAT -o awg+
     [ "$1" = del ] || [ "$IPV6_ON" = 1 ] && hook "$1" ip6t filter FORWARD I AWG6 -i br+
     return 0
 }
@@ -1795,15 +1894,27 @@ fw_teardown(){
 }
 
 rules_del(){
-    _n=0; while [ "$_n" -lt 10 ] && ip rule del fwmark "$MARK/$MARK_MASK" lookup "$RT_TABLE" 2>/dev/null; do _n=$((_n + 1)); done
-    _n=0; while [ "$_n" -lt 50 ] && ip rule del lookup "$RT_TABLE" 2>/dev/null; do _n=$((_n + 1)); done
+    for _rt in 300 301 302 303 304 305 306 307 400 401 402 403 404 405 406 407; do
+        _n=0; while [ "$_n" -lt 50 ] && ip rule del lookup "$_rt" 2>/dev/null; do _n=$((_n + 1)); done
+    done
+    # <= 2.0.x marked with mask 0x100
+    _n=0; while [ "$_n" -lt 10 ] && ip rule del fwmark 0x100/0x100 2>/dev/null; do _n=$((_n + 1)); done
 }
 
+# Marked traffic -> the tunnel's policy table (which failover may point at
+# the backup tunnel); traffic from a tunnel address -> its own table.
 rules_add(){
     rules_del
-    ip rule add fwmark "$MARK/$MARK_MASK" lookup "$RT_TABLE" prio "$PRIO_MARK"
-    _a=$(iface_addr4)
-    [ -n "$_a" ] && ip rule add from "$_a" lookup "$RT_TABLE" prio "$PRIO_SRC"
+    for _t in $(tunnel_ids); do
+        _rb=$(tun_backup "$_t")
+        tun_select "$_t"
+        # a down tunnel keeps its mark rule when a backup can carry its traffic
+        iface_exists || [ -n "$_rb" ] || continue
+        ip rule add fwmark "$MARK/$MARK_MASK" lookup "$RT_TABLE" prio "$PRIO_MARK"
+        _a=$(iface_addr4)
+        [ -n "$_a" ] && ip rule add from "$_a" lookup "$RT_OWN" prio "$PRIO_SRC"
+    done
+    tun_select t0
     return 0
 }
 
@@ -1822,22 +1933,26 @@ endpoint_ip(){
     "$AWG_BIN" show "$IFACE" endpoints 2>/dev/null | awk '{ print $2; exit }' | sed 's/:[0-9]*$//; s/^\[//; s/\]$//'
 }
 
-# Device rule list from the awg_clients setting: "ip,name,policy,mac;..."
-# Prints "policy match-kind match-value name" lines for valid entries,
+# Device rule list from the awg_clients setting: "ip,name,policy,mac,tunnel;..."
+# Prints "policy match-kind match-value tunnel name" lines for valid entries,
 # direct ones first so an explicit Direct always wins.
 clients_rules(){
     # The trailing echo matters: without a final newline `read` drops the
     # last device.
-    { setting awg_clients; echo; } | tr ';' '\n' | while IFS=',' read -r _ip _name _pol _mac; do
+    _crt=$(tunnel_ids | tr '\n' ' ')
+    _crd=$(default_tunnel)
+    { setting awg_clients; echo; } | tr ';' '\n' | while IFS=',' read -r _ip _name _pol _mac _tun; do
+        _tun=$(printf '%s' "$_tun" | tr -d ' \r')
+        case " $_crt" in *" ${_tun:-none} "*) ;; *) _tun=$_crd ;; esac
         _ip=$(printf '%s' "$_ip" | tr -d ' \r')
         _pol=$(printf '%s' "$_pol" | tr -d ' \r')
         _mac=$(printf '%s' "$_mac" | tr -d ' \r')
         [ -n "$_ip$_mac" ] || continue
         case "$_pol" in vpn_all|vpn_geo|direct) ;; *) _pol=vpn_all ;; esac
         if [ -n "$_mac" ] && is_mac "$_mac"; then
-            echo "$_pol mac $_mac ${_name:-$_ip}"
+            echo "$_pol mac $_mac $_tun ${_name:-$_ip}"
         elif is_cidr4 "$_ip"; then
-            echo "$_pol ip $_ip ${_name:-$_ip}"
+            echo "$_pol ip $_ip $_tun ${_name:-$_ip}"
         else
             log_msg "WARNING: device rule skipped, bad IP/MAC: ip='$_ip' mac='$_mac'"
         fi
@@ -1890,7 +2005,7 @@ vpn_dns_start(){
 # "VPN (all)" devices go to that one.
 dns_redirects(){ # dns_redirects <vpn dnsmasq 0|1> <default policy> <device rules>
     if [ "$1" = 1 ]; then
-        while read -r _pol _kind _val _name; do
+        while read -r _pol _kind _val _tun _name; do
             [ -n "$_pol" ] || continue
             _port=53
             [ "$_pol" = vpn_all ] && _port=$VPN_DNS_PORT
@@ -2026,9 +2141,22 @@ fw_apply(){
     [ "$SET_OK" = 1 ] || _need_geo=0
     [ "$DSET_OK" = 1 ] || _need_direct=0
     [ "$BSET_OK" = 1 ] || _need_block=0
-    # shellcheck disable=SC2046
-    if [ "$_need_geo" = 1 ]; then GEO_CIDRS=$(net_set_rebuild "$SET_GEO" $(mode_net_files vpn))
-    else run_ipset flush "$SET_GEO" 2>/dev/null; fi
+    # VPN lists: every running tunnel fills its own sets from its sections
+    _vpn_tuns=""
+    if [ "$_need_geo" = 1 ]; then
+        for _t in $(tunnel_ids); do
+            tun_up "$_t" || continue
+            [ "$_t" = t0 ] || mode_has_lists vpn "$_t" || continue
+            tun_select "$_t"
+            # shellcheck disable=SC2046
+            _gc=$(net_set_rebuild "$TSET_GEO" $(mode_net_files vpn "$_t"))
+            GEO_CIDRS=$((GEO_CIDRS + ${_gc:-0}))
+            _vpn_tuns="$_vpn_tuns $_t"
+        done
+        tun_select t0
+    else
+        run_ipset flush "$SET_GEO" 2>/dev/null
+    fi
     # shellcheck disable=SC2046
     if [ "$_need_direct" = 1 ]; then DCIDRS=$(net_set_rebuild "$SET_DGEO" $(mode_net_files direct))
     else run_ipset flush "$SET_DGEO" 2>/dev/null; run_ipset flush "$SET_DDNS" 2>/dev/null; fi
@@ -2037,7 +2165,6 @@ fw_apply(){
     else run_ipset flush "$SET_BGEO" 2>/dev/null; fi
 
     for _c in $FW_CHAINS; do chain_reset ipt "${_c%%:*}" "${_c#*:}"; done
-    _mark="-j MARK --set-xmark $MARK/$MARK_MASK"
 
     # --- filter: nothing from the tunnel side may open connections to the
     # router or into the LAN; replies are fine. QUIC is refused into the
@@ -2045,15 +2172,15 @@ fw_apply(){
     # The DoT/DoH rejects must come before "-o awg0 -j ACCEPT".
     ipt -A AWG_IN -m state --state RELATED,ESTABLISHED -j ACCEPT
     ipt -A AWG_IN -j DROP
-    ipt -A AWG_FWD -o "$IFACE" -p udp --dport 443 -j REJECT
-    ipt -A AWG_FWD -i "$IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
-    ipt -A AWG_FWD -i "$IFACE" -j DROP
-    ipt -A AWG_FWD -o "$IFACE" -j ACCEPT
+    ipt -A AWG_FWD -o awg+ -p udp --dport 443 -j REJECT
+    ipt -A AWG_FWD -i awg+ -m state --state RELATED,ESTABLISHED -j ACCEPT
+    ipt -A AWG_FWD -i awg+ -j DROP
+    ipt -A AWG_FWD -o awg+ -j ACCEPT
 
     # --- nat / mangle basics
     ipt -t nat -A AWG_NAT -j MASQUERADE
-    ipt -t mangle -A AWG_MSS -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    ipt -t mangle -A AWG_MSS -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt -t mangle -A AWG_MSS -o awg+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt -t mangle -A AWG_MSS -i awg+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
     # --- policy marks: exclusions first
     ipt -t mangle -A AWG -m addrtype --dst-type LOCAL -j RETURN
@@ -2062,8 +2189,14 @@ fw_apply(){
     done
     ipt -t mangle -A AWG -d 224.0.0.0/4 -j RETURN
     ipt -t mangle -A AWG -p udp -m multiport --dports 67,68,123 -j RETURN
-    _ep=$(endpoint_ip)
-    is_ipv4 "$_ep" && ipt -t mangle -A AWG -d "$_ep" -j RETURN
+    # every server's own address stays outside the tunnels
+    for _t in $(tunnel_ids); do
+        tun_select "$_t"
+        iface_exists || continue
+        _ep=$(endpoint_ip)
+        is_ipv4 "$_ep" && ipt -t mangle -A AWG -d "$_ep" -j RETURN
+    done
+    tun_select t0
     # "always direct" beats every device policy, "VPN (all)" included
     if [ "$_need_direct" = 1 ]; then
         ipt -t mangle -A AWG -m set --match-set "$SET_DGEO" dst -j RETURN
@@ -2071,19 +2204,25 @@ fw_apply(){
     fi
     [ "$_need_block" = 1 ] && ipt -A AWG_BLK -m set --match-set "$SET_BGEO" dst -j REJECT
 
-    if [ "$_need_geo" = 1 ]; then
-        # shellcheck disable=SC2086
-        ipt -t mangle -A AWG_GEO -m set --match-set "$SET_GEO" dst $_mark
-        # shellcheck disable=SC2086
-        ipt -t mangle -A AWG_GEO -m set --match-set "$SET_DNS" dst $_mark
-    fi
+    # Each tunnel's sets mark for that tunnel; with several tunnels the first
+    # match wins (RETURN), a single tunnel keeps the old two rules.
+    _dns6_sets=""
+    for _t in $_vpn_tuns; do
+        tun_select "$_t"
+        for _gs in "$TSET_GEO" "$TSET_DNS"; do
+            ipt -t mangle -A AWG_GEO -m set --match-set "$_gs" dst -j MARK --set-xmark "$MARK/$MARK_MASK"
+            [ "$_vpn_tuns" = " t0" ] || ipt -t mangle -A AWG_GEO -m set --match-set "$_gs" dst -j RETURN
+        done
+        _dns6_sets="$_dns6_sets $TSET_DNS6"
+    done
+    tun_select t0
 
     # Per-device rules. Every device ends in its own RETURN: MARK does not
     # stop the chain, so without it a "VPN (geo)" device fell through to a
     # "VPN (all)" default rule and got all of its traffic tunnelled.
     _devs=0
     _v6_rules=""
-    while read -r _pol _kind _val _name; do
+    while read -r _pol _kind _val _tun _name; do
         [ -n "$_pol" ] || continue
         _m=$(match_args "$_kind" "$_val")
         case "$_pol" in
@@ -2092,7 +2231,7 @@ fw_apply(){
                 ipt -t mangle -A AWG $_m -j RETURN ;;
             vpn_all)
                 # shellcheck disable=SC2086
-                ipt -t mangle -A AWG $_m $_mark
+                ipt -t mangle -A AWG $_m -j MARK --set-xmark "$(tun_mark "$_tun")/$MARK_MASK"
                 # shellcheck disable=SC2086
                 ipt -t mangle -A AWG $_m -j RETURN ;;
             vpn_geo)
@@ -2115,19 +2254,18 @@ EOF
 
     case "$_default" in
         vpn_all)
-            # shellcheck disable=SC2086
-            ipt -t mangle -A AWG $_mark ;;
+            ipt -t mangle -A AWG -j MARK --set-xmark "$(tun_mark "$(default_tunnel)")/$MARK_MASK" ;;
         vpn_geo)
             [ "$_need_geo" = 1 ] && ipt -t mangle -A AWG -j AWG_GEO ;;
     esac
     log_msg "Default policy: $_default"
 
-    fw_apply_ipv6 "$_default" "$_v6_rules" "$_need_geo" "$_need_direct"
+    fw_apply_ipv6 "$_default" "$_v6_rules" "$_need_geo" "$_need_direct" "$_dns6_sets"
     fw_hooks add
     rules_add
 
     _modes=""
-    [ "$_need_geo" = 1 ] && _modes="vpn"
+    for _t in $_vpn_tuns; do _modes="$_modes vpn:$_t"; done
     [ "$_need_direct" = 1 ] && _modes="$_modes direct"
     [ "$_need_block" = 1 ] && _modes="$_modes block"
     dnsmasq_sync "$_modes" "$_enforce_dns"
@@ -2156,7 +2294,7 @@ EOF
 # forwarding where IPv4 would have used the tunnel; clients then fall back
 # to IPv4 (Happy Eyeballs) and take the VPN path. Device rules can only be
 # matched by MAC here (their IPv4 address means nothing to IPv6).
-fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo> <need_direct>
+fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo> <need_direct> <VPN dns6 sets>
     [ "$IPV6_ON" = 1 ] || return 0
     chain_reset ip6t filter AWG6 || return 0
     _rej="-j REJECT --reject-with icmp6-adm-prohibited"
@@ -2168,8 +2306,12 @@ fw_apply_ipv6(){ # <default> <"policy mac" lines> <need_geo> <need_direct>
             direct) ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
             vpn_all) ip6t -A AWG6 -m mac --mac-source "$_mac" $_rej ;;
             vpn_geo)
-                [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] &&
-                    ip6t -A AWG6 -m mac --mac-source "$_mac" -m set --match-set "$SET_DNS6" dst $_rej
+                if [ "$SET6_OK" = 1 ] && [ "$3" = 1 ]; then
+                    for _s6 in $5; do
+                        # shellcheck disable=SC2086
+                        ip6t -A AWG6 -m mac --mac-source "$_mac" -m set --match-set "$_s6" dst $_rej
+                    done
+                fi
                 ip6t -A AWG6 -m mac --mac-source "$_mac" -j RETURN ;;
         esac
     done <<EOF
@@ -2178,7 +2320,12 @@ EOF
     case "$1" in
         vpn_all) ip6t -A AWG6 $_rej ;;
         vpn_geo)
-            [ "$SET6_OK" = 1 ] && [ "$3" = 1 ] && ip6t -A AWG6 -m set --match-set "$SET_DNS6" dst $_rej ;;
+            if [ "$SET6_OK" = 1 ] && [ "$3" = 1 ]; then
+                for _s6 in $5; do
+                    # shellcheck disable=SC2086
+                    ip6t -A AWG6 -m set --match-set "$_s6" dst $_rej
+                done
+            fi ;;
     esac
     log_msg "IPv6 leak guard applied"
 }
@@ -2256,10 +2403,12 @@ daemon_start(){
 
 daemon_gone(){ ! pidof amneziawg-go >/dev/null 2>&1; }
 
+# daemon_stop [all]: this tunnel's daemon exits with its interface; "all"
+# (or a single-tunnel setup) also kills whatever amneziawg-go is left.
 daemon_stop(){
     ip link set "$IFACE" down 2>/dev/null
     ip link del "$IFACE" 2>/dev/null
-    if pidof amneziawg-go >/dev/null 2>&1; then
+    if { [ "$1" = all ] || ! have_extra_tunnels; } && pidof amneziawg-go >/dev/null 2>&1; then
         killall amneziawg-go 2>/dev/null
         wait_for 5 daemon_gone ||
             killall -9 amneziawg-go 2>/dev/null
@@ -2292,6 +2441,8 @@ iface_configure(){
     ip link set "$IFACE" mtu "${MTU:-$MTU_DEFAULT}"
     ip link set "$IFACE" up
     ip route replace default dev "$IFACE" table "$RT_TABLE"
+    ip route replace default dev "$IFACE" table "$RT_OWN"
+    rm -f "$RUN_DIR/failover_$TUN"
 }
 
 # tunnel_up <manual|auto>: lock must be held
@@ -2305,6 +2456,7 @@ tunnel_up(){
         return 0
     fi
     settings_reload
+    tun_select t0
     gen_config || return 1
     if ! br0_has_ip; then
         log_msg "Waiting for the LAN bridge (br0)..."
@@ -2312,11 +2464,25 @@ tunnel_up(){
     fi
     daemon_start || { daemon_stop; return 1; }
     iface_configure || { daemon_stop; return 1; }
+    rm -f "$DATA_FILE" "$RX_LAST"
+    # Extra servers: one that does not come up is logged and left down, the
+    # others keep working.
+    for _t in $(tunnel_ids); do
+        [ "$_t" = t0 ] && continue
+        tun_select "$_t"
+        rm -f "$DATA_FILE" "$RX_LAST"
+        if gen_config && daemon_start && iface_configure; then
+            log_msg "Tunnel '$(tun_name "$_t")' ($IFACE) started"
+        else
+            log_msg "ERROR: tunnel '$(tun_name "$_t")' ($IFACE) did not start"
+            daemon_stop
+        fi
+    done
+    tun_select t0
     rp_filter_set
     fw_apply
     flush_conntrack
     touch "$WANTED_FLAG"
-    rm -f "$DATA_FILE" "$RX_LAST"
     cru a awg_watchdog "*/5 * * * * $SELF watchdog"
     # The page only reads the status file: keep it current while the tunnel
     # runs (2.0.0-2.0.1 rewrote it on operations only, so a working tunnel
@@ -2335,9 +2501,16 @@ tunnel_down(){
     fw_teardown
     rm -f "$DNS_ENFORCE"
     dns_intercept_apply
-    ip route flush table "$RT_TABLE" 2>/dev/null
+    for _t in $(tunnel_ids) t1 t2 t3 t4 t5 t6 t7; do
+        tun_select "$_t"
+        ip route flush table "$RT_TABLE" 2>/dev/null
+        ip route flush table "$RT_OWN" 2>/dev/null
+        [ "$_t" = t0 ] || daemon_stop
+    done
+    tun_select t0
+    rm -f "$RUN_DIR"/failover_t*
     rp_filter_restore
-    daemon_stop
+    daemon_stop all
     sets_destroy
     rm -f "$DNSMASQ_AWG_CONF" "$COUNTS_FILE"
     dnsmasq_include_set 0
@@ -2370,7 +2543,7 @@ probe_target(){
 # upper bound counts), plus slack for the handshake itself. A fixed 180 s
 # took configs with a longer RekeyAfterTime for dead tunnels.
 hs_limit(){
-    _hl=$(setting awg_rekey_after | tr -d ' \r')
+    _hl=$(tset rekey_after | tr -d ' \r')
     _hl=${_hl##*-}
     is_uint "$_hl" 65535 && [ "$_hl" -ge 120 ] || _hl=120
     echo $((_hl + 60))
@@ -2395,16 +2568,16 @@ tunnel_alive(){
 # version the server must run. "" = plain WireGuard (no obfuscation).
 config_protocol(){
     settings_load
-    if [ -n "$(setting awg_random_trailers)$(setting awg_disable_cookies)" ]; then
+    if [ -n "$(tset random_trailers)$(tset disable_cookies)" ]; then
         echo 3.1
-    elif [ -n "$(setting awg_header_protection_key)$(setting awg_content_padding)$(setting awg_rekey_after)$(setting awg_rekey_timeout)$(setting awg_reject_after)$(setting awg_keepalive_timeout)$(setting awg_max_handshake_attempts)" ]; then
+    elif [ -n "$(tset header_protection_key)$(tset content_padding)$(tset rekey_after)$(tset rekey_timeout)$(tset reject_after)$(tset keepalive_timeout)$(tset max_handshake_attempts)" ]; then
         echo 3.0
-    elif [ -n "$(setting awg_s3)$(setting awg_s4)" ] ||
-        printf '%s' "$(setting awg_h1)$(setting awg_h2)$(setting awg_h3)$(setting awg_h4)" | grep -q -- -; then
+    elif [ -n "$(tset s3)$(tset s4)" ] ||
+        printf '%s' "$(tset h1)$(tset h2)$(tset h3)$(tset h4)" | grep -q -- -; then
         echo 2.0
-    elif [ -n "$(setting awg_i1_b64)$(setting awg_i2_b64)$(setting awg_i3_b64)$(setting awg_i4_b64)$(setting awg_i5_b64)$(setting awg_initdata)" ]; then
+    elif [ -n "$(tset i1_b64)$(tset i2_b64)$(tset i3_b64)$(tset i4_b64)$(tset i5_b64)$(tset initdata)" ]; then
         echo 1.5
-    elif [ -n "$(setting awg_jc)$(setting awg_s1)$(setting awg_s2)$(setting awg_h1)" ]; then
+    elif [ -n "$(tset jc)$(tset s1)$(tset s2)$(tset h1)" ]; then
         echo 1.0
     fi
 }
@@ -2499,6 +2672,30 @@ do_start(){ # do_start [manual|auto]
     else
         log_msg "WARNING: no handshake yet, the watchdog keeps retrying"
     fi
+    # Extra servers, one by one: on a manual start a broken one is stopped
+    # (its devices fall back to their backup tunnel or go direct).
+    if [ "$_rc" -eq 0 ] && iface_exists; then
+        _stopped=0
+        for _t in $(tunnel_ids); do
+            [ "$_t" = t0 ] && continue
+            tun_select "$_t"
+            iface_exists || continue
+            if tunnel_verify "$VERIFY_TIMEOUT" && data_verify; then
+                log_msg "Tunnel '$(tun_name "$_t")' verified"
+            elif [ "$_mode" = manual ]; then
+                log_msg "ERROR: tunnel '$(tun_name "$_t")': no handshake or no data passes (this config is for $(protocol_name)), stopping it"
+                daemon_stop
+                _stopped=1
+            else
+                log_msg "WARNING: tunnel '$(tun_name "$_t")' not verified yet, the watchdog keeps retrying"
+            fi
+        done
+        tun_select t0
+        if [ "$_stopped" = 1 ] && lock_acquire; then
+            fw_apply
+            lock_release
+        fi
+    fi
     geo_ensure_background
     status_write
     return "$_rc"
@@ -2578,34 +2775,115 @@ do_watchdog(){
     cru a awg_status "* * * * * $SELF status_refresh"
     lock_busy && return 0
     log_trim
-    _why=""
-    if ! iface_exists; then
-        _why="interface $IFACE missing"
-    elif ! pidof amneziawg-go >/dev/null 2>&1; then
-        _why="amneziawg-go is not running"
-    elif ! tunnel_alive; then
-        _why="no handshake with the server for over 3 minutes"
+    tun_select t0
+    _why=$(tun_why)
+    if [ -n "$_why" ]; then
+        log_msg "WATCHDOG: $_why, restarting"
+        _tail=$(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')
+        [ -n "$_tail" ] && log_msg "WATCHDOG: last daemon output: $_tail"
+        do_restart auto
+        return
     fi
-    if [ -z "$_why" ]; then
-        # Handshakes are fine; check that data gets through too, unless the
-        # rx counter already showed real traffic in the last few minutes.
-        _dm=$(cut -d' ' -f1 "$DATA_FILE" 2>/dev/null)
-        if data_failed || [ -z "$_dm" ] || [ $(($(date +%s) - _dm)) -gt 360 ]; then
-            data_probe
-            case $? in
-                0) data_failed && log_msg "Data passes through the tunnel again"
-                   data_mark ok ;;
-                1) data_failed || log_msg "WARNING: $DATA_FAIL_MSG (this config is for $(protocol_name))"
-                   data_mark fail ;;
-            esac
-            status_write
+    watchdog_data_check
+    # extra servers: only the broken one is restarted
+    _rs=0
+    for _t in $(tunnel_ids); do
+        [ "$_t" = t0 ] && continue
+        tun_select "$_t"
+        _why=$(tun_why)
+        if [ -z "$_why" ]; then
+            watchdog_data_check
+        elif lock_acquire; then
+            log_msg "WATCHDOG: tunnel '$(tun_name "$_t")' ($IFACE): $_why, restarting it"
+            tun_restart_one
+            lock_release
+            _rs=1
         fi
-        return 0
+    done
+    tun_select t0
+    if [ "$_rs" = 1 ] && lock_acquire; then
+        fw_apply
+        lock_release
     fi
-    log_msg "WATCHDOG: $_why, restarting"
-    _tail=$(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')
-    [ -n "$_tail" ] && log_msg "WATCHDOG: last daemon output: $_tail"
-    do_restart auto
+    failover_check
+    status_write
+}
+
+# Why the selected tunnel needs a restart ("" = it does not).
+tun_why(){
+    if ! iface_exists; then
+        echo "interface $IFACE missing"
+    elif ! have_extra_tunnels && ! pidof amneziawg-go >/dev/null 2>&1; then
+        echo "amneziawg-go is not running"
+    elif ! tunnel_alive; then
+        echo "no handshake with the server for over 3 minutes"
+    fi
+}
+
+# Handshakes are fine; check that data gets through too, unless the rx
+# counter already showed real traffic in the last few minutes.
+watchdog_data_check(){
+    _dm=$(cut -d' ' -f1 "$DATA_FILE" 2>/dev/null)
+    if data_failed || [ -z "$_dm" ] || [ $(($(date +%s) - _dm)) -gt 360 ]; then
+        data_probe
+        case $? in
+            0) data_failed && log_msg "Data passes through the tunnel again$([ "$TUN" = t0 ] || echo " ($(tun_name "$TUN"))")"
+               data_mark ok ;;
+            1) data_failed || log_msg "WARNING: $([ "$TUN" = t0 ] || echo "tunnel '$(tun_name "$TUN")': ")$DATA_FAIL_MSG (this config is for $(protocol_name))"
+               data_mark fail ;;
+        esac
+        status_write
+    fi
+}
+
+# Restart the selected (extra) tunnel alone. Lock must be held.
+tun_restart_one(){
+    daemon_stop
+    rm -f "$DATA_FILE" "$RX_LAST"
+    if ! { gen_config && daemon_start && iface_configure; }; then
+        log_msg "ERROR: tunnel '$(tun_name "$TUN")' did not restart"
+        daemon_stop
+    fi
+}
+
+# ---------------------------------------------------------------- failover
+# A tunnel with a backup (setting "backup" = another tunnel id): while it is
+# not healthy and the backup is, its policy table (the one its marked traffic
+# looks up) routes through the backup's interface; marks and rules stay as
+# they are, so nothing else moves. Back to its own interface once healthy.
+tun_healthy(){ # tun_healthy <id>
+    tun_select "$1"
+    iface_exists || return 1
+    _tha=$(handshake_age) || return 1
+    [ "$_tha" -le "$(hs_limit)" ] && ! data_failed
+}
+
+tun_backup(){ # tun_backup <id>: its valid backup tunnel, or nothing
+    tun_select "$1"
+    _tb=$(tset backup)
+    [ -n "$_tb" ] && [ "$_tb" != "$1" ] && tunnel_ids | grep -qx "$_tb" && echo "$_tb"
+}
+
+failover_check(){
+    for _ft in $(tunnel_ids); do
+        _fb=$(tun_backup "$_ft")
+        [ -n "$_fb" ] || continue
+        _fcur=$(cat "$RUN_DIR/failover_$_ft" 2>/dev/null)
+        if tun_healthy "$_ft"; then
+            [ -n "$_fcur" ] || continue
+            tun_select "$_ft"
+            ip route replace default dev "$IFACE" table "$RT_TABLE"
+            rm -f "$RUN_DIR/failover_$_ft"
+            log_msg "Failover: '$(tun_name "$_ft")' works again, its traffic is back on it"
+        elif tun_healthy "$_fb"; then
+            [ "$_fcur" = "$_fb" ] && continue
+            tun_select "$_ft"
+            ip route replace default dev "awg${_fb#t}" table "$RT_TABLE"
+            echo "$_fb" > "$RUN_DIR/failover_$_ft"
+            log_msg "Failover: '$(tun_name "$_ft")' is not working, its traffic goes through '$(tun_name "$_fb")'"
+        fi
+    done
+    tun_select t0
 }
 
 # Cron every minute while the tunnel runs. An idle tunnel (no traffic, no
@@ -2617,11 +2895,13 @@ do_status_refresh(){
         cru d awg_status 2>/dev/null
         return 0
     fi
-    if iface_exists && ! lock_busy; then
+    for _t in $(tunnel_ids); do
+        tun_select "$_t"
+        iface_exists && ! lock_busy || continue
         _age=$(handshake_age) || _age=999999
         if [ "$_age" -gt "$(hs_limit)" ]; then
-            _t=$(probe_target)
-            [ -n "$_t" ] && ping -c 1 -W 1 -I "$IFACE" "$_t" >/dev/null 2>&1
+            _pt=$(probe_target)
+            [ -n "$_pt" ] && ping -c 1 -W 1 -I "$IFACE" "$_pt" >/dev/null 2>&1
         fi
         # Passive data check: more came back than handshakes and keepalives
         # (well under 4 KiB a minute). Packets the data obfuscation cannot
@@ -2636,7 +2916,9 @@ do_status_refresh(){
                 data_mark ok
             fi
         fi
-    fi
+    done
+    tun_select t0
+    lock_busy || failover_check
     status_write
     conns_write
 }
@@ -2653,6 +2935,7 @@ do_saveconf(){
     lock_acquire || return 1
     # DoH is independent of the tunnel config: apply it even when that is bad.
     doh_apply_if_changed
+    tun_select t0
     gen_config
     _rc=$?
     _changed=$CONFIG_CHANGED
@@ -2667,7 +2950,34 @@ do_saveconf(){
         do_start manual
         return $?
     fi
-    iface_exists && fw_apply && flush_conntrack
+    if iface_exists; then
+        # Extra servers: a new or changed one (re)starts alone, a removed one
+        # stops; the others keep their connections.
+        _ids=" $(tunnel_ids | tr '\n' ' ')"
+        for _t in t1 t2 t3 t4 t5 t6 t7; do
+            tun_select "$_t"
+            case "$_ids" in
+                *" $_t "*)
+                    gen_config || continue
+                    if ! iface_exists; then
+                        log_msg "Starting the new tunnel '$(tun_name "$_t")' ($IFACE)"
+                        tun_restart_one
+                    elif [ "$CONFIG_CHANGED" = 1 ]; then
+                        log_msg "Tunnel '$(tun_name "$_t")' changed, restarting it"
+                        tun_restart_one
+                    fi ;;
+                *)
+                    if iface_exists; then
+                        log_msg "Tunnel $IFACE removed, stopping it"
+                        daemon_stop
+                        ip route flush table "$RT_TABLE" 2>/dev/null
+                        ip route flush table "$RT_OWN" 2>/dev/null
+                    fi ;;
+            esac
+        done
+        tun_select t0
+        fw_apply && flush_conntrack
+    fi
     lock_release
     geo_ensure_background
     return 0
@@ -2752,6 +3062,16 @@ conns_write(){
     [ -r "$_ct" ] || _ct="$SYS_ROOT/proc/net/ip_conntrack"
     _ta=""
     iface_exists && _ta=$(iface_addr4)
+    # every running tunnel's address -> its id (VPN = the reply comes back there)
+    _tad=""
+    for _t in $(tunnel_ids); do
+        tun_select "$_t"
+        iface_exists || continue
+        _a=$(iface_addr4)
+        [ -n "$_a" ] && _tad="$_tad$_a=$_t
+"
+    done
+    tun_select t0
     # LAN subnets (bridges) the devices live in
     _lan=$(ip -4 route show table main scope link 2>/dev/null | awk '$1 ~ /\// { for (i = 2; i < NF; i++) if ($i == "dev" && $(i + 1) ~ /^br/) print $1 }' | tr '\n' ' ')
     _rtr=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }')
@@ -2766,14 +3086,14 @@ conns_write(){
         elif have conntrack; then
             conntrack -L -f ipv4 2>/dev/null | awk '{ print "c\t" $0 }'
         fi
-    } | awk -v ta="$_ta" -v lan="$_lan" -v rtr="$_rtr" -v now="$(date +%s)" '
+    } | awk -v ta="$_ta" -v tad="$_tad" -v lan="$_lan" -v rtr="$_rtr" -v now="$(date +%s)" '
         function ip2n(ip,   o) { split(ip, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
         function inlan(ip,   i, j, p, m) {
             for (i = 1; i <= nl; i++) { split(L[i], p, "/"); m = 1; for (j = p[2]; j < 32; j++) m *= 2; if (int(ip2n(ip) / m) == int(ip2n(p[1]) / m)) return 1 }
             return 0
         }
         function esc(s) { gsub(/[\\"]/, "", s); gsub(/\t/, " ", s); return s }
-        BEGIN { nl = split(lan, L, " "); FS = "\t" }
+        BEGIN { nl = split(lan, L, " "); FS = "\t"; nt = split(tad, T, "\n"); for (i = 1; i <= nt; i++) if (T[i] != "") { e = index(T[i], "="); tmap[substr(T[i], 1, e - 1)] = substr(T[i], e + 1) } }
         $1 == "n" { if ($3 != "") nmac[toupper($3)] = $4; if ($2 != "") nip[$2] = $4; next }
         $1 == "l" { lmac[$2] = toupper($3); if ($4 != "") lname[toupper($3)] = $4; next }
         $1 == "a" { amac[$2] = toupper($3); next }
@@ -2788,10 +3108,10 @@ conns_write(){
                 else if (f[i] ~ /^bytes=/) b += substr(f[i], 7)
             }
             if (src !~ /^[0-9.]+$/ || src == rtr || !inlan(src) || inlan(dst)) next
-            via = (ta != "" && rdst == ta) ? "v" : "d"
+            via = (rdst in tmap) ? "v" : "d"
             if (!(src in seen)) { seen[src] = 1; dev[++nd] = src }
             cnt[src, via]++; byt[src, via] += b
-            if (via == "v") { key = src SUBSEP dst SUBSEP dport SUBSEP proto; if (!(key in tn)) tk[src, ++ntk[src]] = key; tn[key]++; tb[key] += b }
+            if (via == "v") { key = src SUBSEP dst SUBSEP dport SUBSEP proto; if (!(key in tn)) tk[src, ++ntk[src]] = key; tn[key]++; tb[key] += b; tt[key] = tmap[rdst] }
         }
         END {
             printf "{\"updated\":%d,\"tunnel_addr\":\"%s\",\"devices\":[", now, ta
@@ -2806,7 +3126,7 @@ conns_write(){
                     best = 0
                     for (i = 1; i <= m; i++) if (!used[i] && (best == 0 || tn[tk[ip, i]] > tn[tk[ip, best]])) best = i
                     used[best] = 1; split(tk[ip, best], q, SUBSEP)
-                    printf "%s{\"dst\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"n\":%d,\"bytes\":%d}", (t > 1 ? "," : ""), q[2], q[3], q[4], tn[tk[ip, best]], tb[tk[ip, best]]
+                    printf "%s{\"dst\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"n\":%d,\"bytes\":%d,\"tunnel\":\"%s\"}", (t > 1 ? "," : ""), q[2], q[3], q[4], tn[tk[ip, best]], tb[tk[ip, best]], esc(tt[tk[ip, best]])
                 }
                 printf "]}"
             }
@@ -2872,6 +3192,29 @@ status_write(){
         printf 's\tdoh_proto\t%s\n' "$(cat "$DOH_PROTO_FILE" 2>/dev/null)"
         printf 'r\tdot_enabled\t%s\n' "$([ "$(nvram_get_safe dnspriv_enable)" = 1 ] && echo true || echo false)"
         [ -f "$OP_FILE" ] && printf 'o\t%s\n' "$(cat "$OP_FILE")"
+        for _t in $(tunnel_ids); do
+            _tbk=$(tun_backup "$_t")
+            tun_select "$_t"
+            _trn=false _tln="" _tha=-1 _trx=0 _ttx=0
+            if iface_exists; then
+                _trn=true _tln=down
+                if _tha=$(handshake_age); then
+                    if [ "$_tha" -le "$(hs_limit)" ]; then
+                        _tln=up
+                        data_failed && _tln=nodata
+                    fi
+                else
+                    _tha=-1
+                fi
+                # shellcheck disable=SC2046
+                set -- $("$AWG_BIN" show "$IFACE" transfer 2>/dev/null | head -n 1)
+                _trx=${2:-0} _ttx=${3:-0}
+            fi
+            printf 't\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_t" "$(tun_name "$_t")" "$IFACE" "$_trn" \
+                "$_tln" "$_tha" "$(tset peer_endpoint)" "$_trx" "$_ttx" "$(config_protocol)" "$_tbk" \
+                "$(cat "$RUN_DIR/failover_$_t" 2>/dev/null)"
+        done
+        tun_select t0
         [ -n "$_dump" ] && printf '%s\n' "$_dump" | sed 's/^/d\t/'
         [ -f "$LOG_FILE" ] && tail -n 30 "$LOG_FILE" | sed 's/^/l\t/'
     } | awk -v now="$_now" '
@@ -2905,6 +3248,13 @@ status_write(){
             if (kind == "s" || kind == "r") {
                 tab = index(rest, "\t"); k = substr(rest, 1, tab - 1); v = substr(rest, tab + 1)
                 out = out (out == "" ? "" : ",") "\"" k "\":" (kind == "s" ? "\"" esc(v) "\"" : (v == "" ? "0" : v))
+            } else if (kind == "t") {
+                n = split(rest, f, "\t")
+                tj = "{\"id\":\"" esc(f[1]) "\",\"name\":\"" esc(f[2]) "\",\"iface\":\"" esc(f[3]) "\",\"running\":" f[4] \
+                    ",\"link\":\"" esc(f[5]) "\",\"handshake_age\":" (f[6] + 0) ",\"endpoint\":\"" esc(f[7]) "\"," \
+                    "\"transfer_rx\":\"" hsize(f[8]) "\",\"transfer_tx\":\"" hsize(f[9]) "\",\"protocol\":\"" esc(f[10]) "\"," \
+                    "\"backup\":\"" esc(f[11]) "\",\"via\":\"" esc(f[12]) "\"}"
+                tuns = tuns (tuns == "" ? "" : ",") tj
             } else if (kind == "o") {
                 n = split(rest, f, "|")
                 op = "{\"id\":\"" esc(f[1]) "\",\"name\":\"" esc(f[2]) "\",\"state\":\"" esc(f[3]) "\",\"msg\":\"" esc(f[4]) "\"}"
@@ -2920,8 +3270,8 @@ status_write(){
             }
         }
         END {
-            printf "{%s,\"public_key\":\"%s\",\"listen_port\":\"%s\",\"peers\":[%s],\"op\":%s,\"log\":\"%s\"}\n",
-                out, esc(pub), esc(port), peers, (op == "" ? "null" : op), logtxt
+            printf "{%s,\"public_key\":\"%s\",\"listen_port\":\"%s\",\"peers\":[%s],\"tunnels\":[%s],\"op\":%s,\"log\":\"%s\"}\n",
+                out, esc(pub), esc(port), peers, tuns, (op == "" ? "null" : op), logtxt
         }' > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"
 }
 

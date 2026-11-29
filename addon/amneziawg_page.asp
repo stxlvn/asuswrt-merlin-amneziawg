@@ -181,6 +181,19 @@ var CONF_PEER_KEYS = {
     publickey: 'awg_peer_pubkey', presharedkey: 'awg_peer_psk', endpoint: 'awg_peer_endpoint',
     allowedips: 'awg_peer_allowedips', persistentkeepalive: 'awg_peer_keepalive'
 };
+// element id -> the key written into a .conf (extra servers are edited as .conf text)
+var CONF_NAMES = {
+    awg_privatekey: 'PrivateKey', awg_address: 'Address', awg_listenport: 'ListenPort', awg_dns: 'DNS', awg_mtu: 'MTU',
+    awg_jc: 'Jc', awg_jmin: 'Jmin', awg_jmax: 'Jmax', awg_s1: 'S1', awg_s2: 'S2', awg_s3: 'S3', awg_s4: 'S4',
+    awg_h1: 'H1', awg_h2: 'H2', awg_h3: 'H3', awg_h4: 'H4',
+    awg_i1: 'I1', awg_i2: 'I2', awg_i3: 'I3', awg_i4: 'I4', awg_i5: 'I5',
+    awg_header_protection_key: 'HeaderProtectionKey', awg_content_padding: 'ContentPaddingAddition',
+    awg_rekey_after: 'RekeyAfterTime', awg_rekey_timeout: 'RekeyTimeout', awg_reject_after: 'RejectAfterTime',
+    awg_keepalive_timeout: 'KeepaliveTimeout', awg_max_handshake_attempts: 'MaxHandshakeAttempts',
+    awg_random_trailers: 'RandomTrailers', awg_disable_cookies: 'DisableCookies',
+    awg_peer_pubkey: 'PublicKey', awg_peer_psk: 'PresharedKey', awg_peer_endpoint: 'Endpoint',
+    awg_peer_allowedips: 'AllowedIPs', awg_peer_keepalive: 'PersistentKeepalive'
+};
 // Merlin drops everything after a space in some values: strip blanks here.
 var NO_SPACE_FIELDS = {awg_peer_allowedips: 1, awg_address: 1, awg_dns: 1,
     awg_doh_url: 1, awg_doh_url2: 1, awg_doh_bootstrap: 1, awg_dot_server: 1, awg_dot_server2: 1};
@@ -303,7 +316,8 @@ function openConnsModal(ip){
     document.getElementById('conns_modal_title').textContent = 'Куда обращается ' + (d.name ? d.name + ' (' + d.ip + ')' : d.ip);
     document.getElementById('conns_modal_rows').innerHTML = (d.top || []).map(function(t){
         return '<tr><td>' + escHtml(t.dst) + '</td><td>' + escHtml(t.port || '—') + '</td><td>' + escHtml(t.proto) + '</td><td>' +
-            t.n + '</td><td>' + (t.bytes ? hsize(t.bytes) : '—') + '</td></tr>';
+            t.n + '</td><td>' + (t.bytes ? hsize(t.bytes) : '—') + '</td>' +
+            '<td class="tun_only"' + (extraTunnels.length ? '' : ' style="display:none;"') + '>' + escHtml(t.tunnel ? tunnelName(t.tunnel) : '—') + '</td></tr>';
     }).join('');
     document.getElementById('conns_modal').style.display = 'flex';
 }
@@ -382,7 +396,7 @@ function initial(){
     refreshConns(false);
     setInterval(function(){ refreshConns(false); }, 20000);
     for(var li = 0; li < LIST_UI.length; li++) initTagList(LIST_UI[li][0], listOpts(LIST_UI[li][2]));
-    document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ closeListModal(); closeConnsModal(); } });
+    document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ closeListModal(); closeConnsModal(); closeTunnelModal(); } });
     checkForUpdate();
 }
 
@@ -452,23 +466,33 @@ function loadSettings(){
     syncDotPreset(1);
     syncDotPreset(2);
     updateDohVisibility();
+    loadTunnels();
     loadClients();
     loadGeoSettings();
     updateGeoVisibility();
 }
 
-function validateForm(){
-    var pk = getVal('awg_privatekey'), pub = getVal('awg_peer_pubkey'), ep = getVal('awg_peer_endpoint');
+// get(id) -> the value of a config field (the form, or a parsed extra server)
+function validateConf(get){
+    var pk = get('awg_privatekey'), pub = get('awg_peer_pubkey'), ep = get('awg_peer_endpoint');
     if(!pk || !pub || !ep) return 'Обязательно: приватный ключ, публичный ключ пира и адрес сервера.';
     if(!WG_KEY_RE.test(pk) || !WG_KEY_RE.test(pub)) return 'Неверный формат ключа: нужен ключ WireGuard из 44 символов base64.';
-    var psk = getVal('awg_peer_psk'), hpk = getVal('awg_header_protection_key');
+    var psk = get('awg_peer_psk'), hpk = get('awg_header_protection_key');
     if(psk && !WG_KEY_RE.test(psk)) return 'Неверный формат общего ключа (PSK).';
     if(hpk && !WG_KEY_RE.test(hpk)) return 'Неверный формат ключа защиты заголовков.';
     if(!/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):\d{1,5}$/.test(ep)) return 'Адрес сервера должен быть в виде host:port (например server.example.com:51820).';
-    var jmin = getVal('awg_jmin'), jmax = getVal('awg_jmax');
+    var jmin = get('awg_jmin'), jmax = get('awg_jmax');
     if(jmin && jmax && parseInt(jmin, 10) > parseInt(jmax, 10)) return 'Jmin не может быть больше Jmax.';
-    var mtu = getVal('awg_mtu');
+    var mtu = get('awg_mtu');
     if(mtu && !(/^\d+$/.test(mtu) && +mtu >= 576 && +mtu <= 9000)) return 'MTU должен быть числом от 576 до 9000.';
+    return '';
+}
+
+function validateForm(){
+    var cerr = validateConf(getVal);
+    if(cerr) return cerr;
+    var terr = validateTunnels();
+    if(terr) return terr;
     var rows = document.querySelectorAll('#awg_client_rows tr');
     for(var i = 0; i < rows.length; i++){
         var ip = rows[i].querySelector('.client_ip').value.trim();
@@ -572,11 +596,248 @@ function saveSettings(){
     custom_settings.awg_geo_update_interval = document.getElementById('geo_update_interval').value;
     custom_settings.awg_geo_autoupdate = custom_settings.awg_geo_update_interval === 'off' ? '0' : '1';
     custom_settings.awg_lists_via_vpn = document.getElementById('lists_via_vpn').checked ? '1' : '0';
+    saveTunnels();
     saveUserSections();
 
     if(!confirm('Сохранить настройки?\nЕсли туннель запущен и изменились ключи, адрес или параметры обфускации, он будет перезапущен.')) return;
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
     runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 240, true);
+}
+
+// === Servers (tunnels): t0 is the form above (awg_*), t1..t7 are extra servers with
+// the same fields under awg_tN_*, listed in awg_tunnels ("none" = none). An extra
+// server is edited as .conf text. Devices, "VPN (all)" and VPN list sections pick a
+// server; a server may name a backup (awg_backup / awg_tN_backup).
+var TUNNEL_IDS = ['t1', 't2', 't3', 't4', 't5', 't6', 't7'];
+var TUNNEL_FIELDS = CONFIG_FIELDS.filter(function(k){ return !/^awg_do[ht]_/.test(k); });
+var extraTunnels = [];
+var removedTunnels = [];
+var tunnelMeta = {t0: {name: '', backup: ''}};   // id -> {name, backup, conf, fields}
+var tunnelStatus = {};                          // id -> entry of status.tunnels
+var editTunnel = '';
+var TUN_LINK = {up: ['Подключено', '#5cb85c'], nodata: ['Нет трафика', '#fc0'], down: ['Нет связи', '#f66']};
+
+function tunKey(id, field){ return 'awg_' + id + '_' + field; }
+function allTunnels(){ return ['t0'].concat(extraTunnels); }
+function tunnelDefaultName(id){ return id === 't0' ? 'Основной' : 'Сервер ' + id.slice(1); }
+function tunnelName(id){ var m = tunnelMeta[id]; return (m && m.name) || tunnelDefaultName(id); }
+
+function tunnelConfFromSettings(id){
+    var L = ['[Interface]'], P = ['[Peer]'];
+    Object.keys(CONF_NAMES).forEach(function(f){
+        var m = f.match(/^awg_i([1-5])$/), v = '';
+        if(m){
+            var b = custom_settings[tunKey(id, 'i' + m[1] + '_b64')];
+            if(b){ try { v = b64dec(b); } catch(e){} }
+        } else {
+            v = custom_settings[tunKey(id, f.slice(4))] || '';
+        }
+        if(v) (/^awg_peer_/.test(f) ? P : L).push(CONF_NAMES[f] + ' = ' + v);
+    });
+    return L.join('\n') + '\n\n' + P.join('\n') + '\n';
+}
+
+function loadTunnels(){
+    extraTunnels = [];
+    removedTunnels = [];
+    tunnelMeta = {t0: {name: custom_settings.awg_tunnel_name || '', backup: custom_settings.awg_backup || ''}};
+    String(custom_settings.awg_tunnels || '').split(',').forEach(function(id){
+        id = id.trim();
+        if(TUNNEL_IDS.indexOf(id) >= 0 && extraTunnels.indexOf(id) < 0) extraTunnels.push(id);
+    });
+    extraTunnels.forEach(function(id){
+        var conf = tunnelConfFromSettings(id);
+        tunnelMeta[id] = {name: custom_settings[tunKey(id, 'name')] || '', backup: custom_settings[tunKey(id, 'backup')] || '',
+            conf: conf, fields: confToFields(conf).fields};
+    });
+    allTunnels().forEach(function(id){
+        if(allTunnels().indexOf(tunnelMeta[id].backup) < 0 || tunnelMeta[id].backup === id) tunnelMeta[id].backup = '';
+    });
+    var dt = document.getElementById('default_tunnel');
+    if(dt) dt.innerHTML = tunnelOptionsHtml(custom_settings.awg_default_tunnel, false);
+    setVal('default_tunnel', allTunnels().indexOf(custom_settings.awg_default_tunnel) >= 0 ? custom_settings.awg_default_tunnel : 't0');
+    var gt = document.getElementById('geo_tunnel');
+    if(gt) gt.innerHTML = tunnelOptionsHtml(custom_settings.awg_geo_tunnel, false);
+    setVal('geo_tunnel', allTunnels().indexOf(custom_settings.awg_geo_tunnel) >= 0 ? custom_settings.awg_geo_tunnel : 't0');
+    renderTunnelRows();
+}
+
+// <option>s of every server; withDefault adds "default" (value "")
+function tunnelOptionsHtml(sel, withDefault){
+    var h = withDefault ? '<option value=""' + (sel ? '' : ' selected') + '>по умолчанию</option>' : '';
+    allTunnels().forEach(function(id){
+        h += '<option value="' + id + '"' + (id === sel ? ' selected' : '') + '>' + escHtml(tunnelName(id)) + '</option>';
+    });
+    return h;
+}
+
+function tunnelStatusHtml(id){
+    var t = tunnelStatus[id];
+    if(!t) return '<span style="color:#888;">—</span>';
+    var h;
+    if(!t.running) h = '<span style="color:#888;">Остановлен</span>';
+    else {
+        var l = TUN_LINK[t.link] || TUN_LINK.down;
+        h = '<span style="color:' + l[1] + ';">&#9679; ' + l[0] + '</span>' +
+            '<br><span style="font-size:11px; color:#888;">' + escHtml(t.transfer_rx || '0 B') + ' / ' + escHtml(t.transfer_tx || '0 B') + '</span>';
+    }
+    if(t.via) h += '<br><span style="font-size:11px; color:#fc0;">трафик идёт через «' + escHtml(tunnelName(t.via)) + '»</span>';
+    return h;
+}
+
+function renderTunnelRows(){
+    var tb = document.getElementById('awg_tunnel_rows');
+    if(tb) tb.innerHTML = allTunnels().map(function(id){
+        var m = tunnelMeta[id];
+        var ep = id === 't0' ? getVal('awg_peer_endpoint') : ((m.fields && m.fields.awg_peer_endpoint) || '');
+        var bopts = '<option value="">нет</option>' + allTunnels().filter(function(x){ return x !== id; }).map(function(x){
+            return '<option value="' + x + '"' + (m.backup === x ? ' selected' : '') + '>' + escHtml(tunnelName(x)) + '</option>';
+        }).join('');
+        return '<tr><td><input type="text" class="input_20_table" maxlength="32" value="' + escHtml(m.name || '') +
+            '" placeholder="' + escHtml(tunnelDefaultName(id)) + '" onchange="renameTunnel(\'' + id + '\', this.value);"></td>' +
+            '<td style="word-break:break-all;">' + escHtml(ep || '—') + '</td>' +
+            '<td id="tun_st_' + id + '">' + tunnelStatusHtml(id) + '</td>' +
+            '<td><select class="input_option" style="width:100%;" onchange="tunnelMeta[\'' + id + '\'].backup = this.value;">' + bopts + '</select></td>' +
+            '<td style="text-align:center;">' + (id === 't0'
+                ? '<span style="font-size:11px; color:#888;">настройки выше</span>'
+                : '<input type="button" class="button_gen" value="Конфиг" style="font-size:11px; padding:2px 8px;" onclick="openTunnelModal(\'' + id + '\');"> ' +
+                  '<button type="button" class="awg-remove-btn" title="Удалить" onclick="deleteTunnel(\'' + id + '\');">&times;</button>') +
+            '</td></tr>';
+    }).join('');
+    updateTunnelVisibility();
+}
+
+function renameTunnel(id, name){
+    tunnelMeta[id].name = String(name || '').trim().replace(/[,;]/g, ' ');
+    renderTunnelRows();
+    refreshTunnelSelects();
+}
+
+// Re-fill every server choice (devices, default, sections) after servers changed.
+function refreshTunnelSelects(){
+    var sels = document.querySelectorAll('select.tun_select');
+    for(var i = 0; i < sels.length; i++){
+        var s = sels[i], def = s.getAttribute('data-default') === '1', v = s.value;
+        if(allTunnels().indexOf(v) < 0) v = def ? '' : 't0';
+        s.innerHTML = tunnelOptionsHtml(v, def);
+        s.value = v;
+    }
+    renderSectionRows();
+    updateTunnelVisibility();
+}
+
+function updateTunnelVisibility(){
+    var multi = extraTunnels.length > 0;
+    var els = document.querySelectorAll('.tun_only');
+    for(var i = 0; i < els.length; i++) els[i].style.display = multi ? '' : 'none';
+}
+
+function updateTunnelStatus(s){
+    tunnelStatus = {};
+    (s.tunnels || []).forEach(function(t){ tunnelStatus[t.id] = t; });
+    allTunnels().forEach(function(id){
+        var el = document.getElementById('tun_st_' + id);
+        if(el) el.innerHTML = tunnelStatusHtml(id);
+    });
+}
+
+function addTunnel(){
+    var free = TUNNEL_IDS.filter(function(id){ return extraTunnels.indexOf(id) < 0; });
+    if(!free.length){ alert('Можно добавить не больше ' + TUNNEL_IDS.length + ' дополнительных серверов.'); return; }
+    openTunnelModal(free[0]);
+}
+
+function openTunnelModal(id){
+    var m = tunnelMeta[id] || {};
+    var isNew = extraTunnels.indexOf(id) < 0;
+    editTunnel = id;
+    setVal('tun_modal_name', isNew ? '' : (m.name || ''));
+    document.getElementById('tun_modal_name').placeholder = tunnelDefaultName(id);
+    setVal('tun_modal_conf', isNew ? '' : (m.conf || ''));
+    setVal('tun_modal_link', '');
+    document.getElementById('tun_modal_title').textContent = isNew ? 'Новый сервер' : 'Сервер «' + tunnelName(id) + '»';
+    document.getElementById('tunnel_modal').style.display = 'flex';
+}
+
+function closeTunnelModal(){
+    var m = document.getElementById('tunnel_modal');
+    if(m) m.style.display = 'none';
+    editTunnel = '';
+}
+
+// import into the dialog: file, vpn:// link
+function tunnelModalSetConf(conf, name){
+    setVal('tun_modal_conf', conf);
+    if(name && !getVal('tun_modal_name')) setVal('tun_modal_name', String(name).replace(/[,;]/g, ' ').slice(0, 32));
+}
+
+function applyTunnelModal(){
+    var id = editTunnel;
+    if(!id) return;
+    var conf = document.getElementById('tun_modal_conf').value;
+    var r = confToFields(conf);
+    var err = validateConf(function(k){ return String(r.fields[k] || '').trim(); });
+    if(err){ alert(err); return; }
+    var m = tunnelMeta[id] || {backup: ''};
+    m.name = getVal('tun_modal_name').replace(/[,;]/g, ' ');
+    m.conf = conf;
+    m.fields = r.fields;
+    tunnelMeta[id] = m;
+    if(extraTunnels.indexOf(id) < 0) extraTunnels.push(id);
+    removedTunnels = removedTunnels.filter(function(x){ return x !== id; });
+    closeTunnelModal();
+    renderTunnelRows();
+    refreshTunnelSelects();
+    if(r.unknown.length) alert('Не используются роутером: ' + r.unknown.join(', '));
+}
+
+function deleteTunnel(id){
+    if(!confirm('Удалить сервер «' + tunnelName(id) + '»?\nОн остановится после «Применить». Устройства и секции, выбравшие его, перейдут на сервер по умолчанию.')) return;
+    extraTunnels = extraTunnels.filter(function(x){ return x !== id; });
+    removedTunnels.push(id);
+    delete tunnelMeta[id];
+    allTunnels().forEach(function(t){ if(tunnelMeta[t].backup === id) tunnelMeta[t].backup = ''; });
+    renderTunnelRows();
+    refreshTunnelSelects();
+}
+
+function validateTunnels(){
+    for(var i = 0; i < extraTunnels.length; i++){
+        var f = tunnelMeta[extraTunnels[i]].fields || {};
+        var err = validateConf(function(k){ return String(f[k] || '').trim(); });
+        if(err) return 'Сервер «' + tunnelName(extraTunnels[i]) + '»: ' + err;
+    }
+    return '';
+}
+
+function clearTunnelKeys(id){
+    for(var k in custom_settings) if(k.indexOf('awg_' + id + '_') === 0) custom_settings[k] = '';
+}
+
+function saveTunnels(){
+    // "none", not "": an empty value might not reach custom_settings.txt
+    custom_settings.awg_tunnels = extraTunnels.join(',') || 'none';
+    custom_settings.awg_tunnel_name = tunnelName('t0');
+    custom_settings.awg_backup = tunnelMeta.t0.backup || '';
+    var dt = getVal('default_tunnel'), gt = getVal('geo_tunnel');
+    custom_settings.awg_default_tunnel = allTunnels().indexOf(dt) >= 0 ? dt : 't0';
+    custom_settings.awg_geo_tunnel = allTunnels().indexOf(gt) >= 0 ? gt : 't0';
+    removedTunnels.forEach(clearTunnelKeys);
+    extraTunnels.forEach(function(id){
+        var m = tunnelMeta[id], f = m.fields || {};
+        clearTunnelKeys(id);
+        custom_settings[tunKey(id, 'name')] = tunnelName(id);
+        custom_settings[tunKey(id, 'backup')] = m.backup || '';
+        TUNNEL_FIELDS.forEach(function(k){
+            var v = String(f[k] || '').trim();
+            if(NO_SPACE_FIELDS[k]) v = v.replace(/\s+/g, '');
+            custom_settings[tunKey(id, k.slice(4))] = v;
+        });
+        for(var n = 1; n <= 5; n++){
+            var iv = String(f['awg_i' + n] || '').trim();
+            custom_settings[tunKey(id, 'i' + n + '_b64')] = iv ? b64enc(iv) : '';
+        }
+    });
 }
 
 // === Маршрутизация: по устройствам с индивидуальными политиками ===
@@ -590,16 +851,17 @@ function loadClients(){
     for(var i = 0; i < entries.length; i++){
         if(!entries[i]) continue;
         var parts = entries[i].split(',');
-        addClientRow(parts[0] || '', parts[1] || '', parts[2] || 'vpn_all', parts[3] || '');
+        addClientRow(parts[0] || '', parts[1] || '', parts[2] || 'vpn_all', parts[3] || '', parts[4] || '');
     }
     updateGeoVisibility();
 }
 
-function addClientRow(ip, name, policy, mac){
+function addClientRow(ip, name, policy, mac, tunnel){
     var tbody = document.getElementById('awg_client_rows');
     var tr = document.createElement('tr');
     policy = policy || 'vpn_all';
     mac = mac || '';
+    tunnel = allTunnels().indexOf(tunnel) >= 0 ? tunnel : '';
     tr.innerHTML =
         '<td><input type="text" class="client_ip input_20_table" value="' + escHtml(ip) + '" placeholder="192.168.1.100"></td>' +
         '<td><input type="text" class="client_mac input_20_table" value="' + escHtml(mac) + '" placeholder="AA:BB:CC:DD:EE:FF" style="font-size:11px;"></td>' +
@@ -609,6 +871,8 @@ function addClientRow(ip, name, policy, mac){
             '<option value="vpn_geo"' + (policy==='vpn_geo'?' selected':'') + '>VPN (гео)</option>' +
             '<option value="direct"' + (policy==='direct'?' selected':'') + '>Напрямую</option>' +
         '</select></td>' +
+        '<td class="tun_only"' + (extraTunnels.length ? '' : ' style="display:none;"') + '><select class="client_tunnel tun_select input_option" data-default="1" style="width:100%;" title="Сервер для «VPN (всё)»; «VPN (гео)» идёт по серверам секций">' +
+            tunnelOptionsHtml(tunnel, true) + '</select></td>' +
         '<td style="text-align:center;"><button type="button" class="awg-remove-btn" onclick="this.closest(\'tr\').remove(); updateGeoVisibility();">&times;</button></td>';
     tbody.appendChild(tr);
     updateGeoVisibility();
@@ -622,10 +886,12 @@ function serializeClients(){
         var mac = rows[i].querySelector('.client_mac').value.trim();
         var name = rows[i].querySelector('.client_name').value.trim();
         var policy = rows[i].querySelector('.client_policy').value;
+        var tsel = rows[i].querySelector('.client_tunnel');
+        var tun = tsel && allTunnels().indexOf(tsel.value) >= 0 ? tsel.value : '';
         // MAC привязывает правило к устройству независимо от того, какой IP
         // ему выдаст DHCP при следующей аренде -- см. amneziawg.sh setup_firewall(),
         // при наличии mac матчинг идёт по -m mac, а не по IP.
-        if(ip) parts.push(ip + ',' + name.replace(/[,;]/g, ' ') + ',' + policy + ',' + mac);
+        if(ip) parts.push(ip + ',' + name.replace(/[,;]/g, ' ') + ',' + policy + ',' + mac + (tun ? ',' + tun : ''));
     }
     return parts.join(';');
 }
@@ -651,6 +917,12 @@ function updateGeoVisibility(){
         }
     }
     document.getElementById('list_row_direct').style.display = anyVpn ? '' : 'none';
+    // a device's server only matters for "VPN (all)"; "VPN (geo)" follows the sections
+    var crow = document.querySelectorAll('#awg_client_rows tr');
+    for(var k = 0; k < crow.length; k++){
+        var ts = crow[k].querySelector('.client_tunnel'), ps = crow[k].querySelector('.client_policy');
+        if(ts && ps) ts.disabled = ps.value !== 'vpn_all';
+    }
 }
 
 // === GeoIP / GeoSite ===
@@ -710,6 +982,8 @@ function sectionModalHtml(id){
             (f === 'files' ? '<div style="color:#666; font-size:11px; margin-top:3px;">Полный путь, например /jffs/lists/my.txt.</div>' : '') +
             '</td></tr>';
     }).join('');
+    rows = '<tr class="tun_only"' + (extraTunnels.length ? '' : ' style="display:none;"') + '><th width="35%">Сервер<br><span style="font-weight:normal; font-size:11px; color:#888;">для режима «Через VPN»</span></th><td>' +
+        '<select id="' + secId(id, 'tunnel') + '" class="input_option tun_select">' + tunnelOptionsHtml('t0', false) + '</select></td></tr>' + rows;
     var opts = ['vpn', 'direct', 'block'].map(function(m){ return '<option value="' + m + '">' + MODE_NAMES[m] + '</option>'; }).join('');
     return '<div id="list_modal_' + id + '" class="awg-list-modal" onclick="if(event.target === this) closeListModal();"><div class="awg-list-box">' +
         '<div class="awg-list-head"><input type="text" id="' + secId(id, 'name') + '" class="input_20_table" maxlength="32" placeholder="Название секции">' +
@@ -733,6 +1007,8 @@ function buildSection(id){
     setVal(secId(id, 'name'), custom_settings[pre + 'name'] || ('Секция ' + id.slice(1)));
     var mode = custom_settings[pre + 'mode'];
     setVal(secId(id, 'mode'), MODE_NAMES[mode] ? mode : 'vpn');
+    var stun = custom_settings[pre + 'tunnel'];
+    setVal(secId(id, 'tunnel'), allTunnels().indexOf(stun) >= 0 ? stun : 't0');
     SECTION_KINDS.forEach(function(f){ setVal(secId(id, f), custom_settings[pre + f] || ''); });
     if(dom && cont) SECTION_KINDS.forEach(function(f){ initTagList(secId(id, f), listOpts(f)); });
 }
@@ -751,8 +1027,9 @@ function renderSectionRows(){
     if(!tb) return;
     tb.innerHTML = userSections.map(function(id){
         var mode = getVal(secId(id, 'mode')) || 'vpn';
+        var via = mode === 'vpn' && extraTunnels.length ? ' · ' + escHtml(tunnelName(getVal(secId(id, 'tunnel')) || 't0')) : '';
         return '<tr id="list_row_' + id + '"><th width="30%">' + escHtml(getVal(secId(id, 'name')) || ('Секция ' + id.slice(1))) +
-            '<br><span style="font-weight:normal; font-size:11px; color:#888;">' + (MODE_NAMES[mode] || '') + '</span></th>' +
+            '<br><span style="font-weight:normal; font-size:11px; color:#888;">' + (MODE_NAMES[mode] || '') + via + '</span></th>' +
             '<td><span id="list_sum_' + id + '" class="awg-list-sum">' + escHtml(listSummary(id)) + '</span></td>' +
             '<td width="110" style="text-align:center;"><input type="button" class="button_gen" value="Настроить" onclick="openListModal(\'' + id + '\');"></td></tr>';
     }).join('');
@@ -786,10 +1063,12 @@ function saveUserSections(){
         var pre = 'awg_sec_' + id + '_';
         custom_settings[pre + 'name'] = (getVal(secId(id, 'name')) || ('Секция ' + id.slice(1))).replace(/[,;]/g, ' ');
         custom_settings[pre + 'mode'] = getVal(secId(id, 'mode')) || 'vpn';
+        var st = getVal(secId(id, 'tunnel'));
+        custom_settings[pre + 'tunnel'] = allTunnels().indexOf(st) >= 0 ? st : 't0';
         SECTION_KINDS.forEach(function(f){ custom_settings[pre + f] = getVal(secId(id, f)); });
     });
     removedSections.forEach(function(id){
-        ['name', 'mode'].concat(SECTION_KINDS).forEach(function(f){ custom_settings['awg_sec_' + id + '_' + f] = ''; });
+        ['name', 'mode', 'tunnel'].concat(SECTION_KINDS).forEach(function(f){ custom_settings['awg_sec_' + id + '_' + f] = ''; });
     });
 }
 
@@ -974,6 +1253,7 @@ function updateStatusUI(s){
     var logbox = document.getElementById('awg_log');
 
     updateDohStatus(s);
+    updateTunnelStatus(s);
     if(s.version){
         currentVersion = s.version;
         document.getElementById('awg_version_info').textContent = 'v' + s.version;
@@ -1191,24 +1471,27 @@ function amneziaJsonToConf(j){
     if(conf.indexOf('$') >= 0) return {error: 'В ссылке остались незаполненные шаблоны ($...): это не готовая конфигурация.'};
     return {conf: conf, name: j.description || j.hostName || ''};
 }
-function importVpnLink(text){
+// onConf(conf, name): where the rebuilt .conf goes (the form by default);
+// inputId: the link field to clear.
+function importVpnLink(text, onConf, inputId){
+    inputId = inputId || 'vpn_link';
     if(!String(text || '').trim()){ alert('Вставьте ссылку vpn://'); return Promise.resolve(false); }
     return decodeVpnPayload(text).then(function(json){
         var j;
         try { j = JSON.parse(json); } catch(e){ throw new Error('json'); }
         var r = amneziaJsonToConf(j);
-        setVal('vpn_link', '');
+        setVal(inputId, '');
         if(r.error){ alert(r.error); return false; }
-        parseConfig(r.conf);
+        (onConf || parseConfig)(r.conf, r.name);
         return true;
     }).catch(function(){
-        setVal('vpn_link', '');
+        setVal(inputId, '');
         alert('Не удалось разобрать ссылку: нужна ссылка vpn:// из «Поделиться» в AmneziaVPN или файл .conf.');
         return false;
     });
 }
 
-function importConfig(){
+function importConfig(onConf){
     var fileInput = document.getElementById('awg_config_file');
     if(!fileInput){
         fileInput = document.createElement('input');
@@ -1225,23 +1508,17 @@ function importConfig(){
         reader.onload = function(e){
             var t = String(e.target.result || '');
             // .vpn files and Amnezia JSON hold a vpn:// share, not a .conf
-            if(/^\s*(vpn:\/\/|\{)/.test(t) || !/\[Interface\]/i.test(t)) importVpnLink(t);
-            else parseConfig(t);
+            if(/^\s*(vpn:\/\/|\{)/.test(t) || !/\[Interface\]/i.test(t)) importVpnLink(t, onConf);
+            else (onConf || parseConfig)(t, '');
         };
         reader.readAsText(fileInput.files[0]);
     };
     fileInput.click();
 }
 
-function parseConfig(text){
-    if(!text) return;
-    // Clear everything an import can set: a 2.0 config must not inherit 3.0
-    // fields left over from an earlier import (mismatched handshake).
-    var k;
-    for(k in CONF_IFACE_KEYS) setVal(CONF_IFACE_KEYS[k], '');
-    for(k in CONF_PEER_KEYS) setVal(CONF_PEER_KEYS[k], '');
-
-    var lines = text.split(/\r?\n/);
+// .conf text -> {fields: {element id: value}, unknown: [keys the router does not use]}
+function confToFields(text){
+    var fields = {}, lines = String(text || '').split(/\r?\n/);
     var section = '', unknown = [];
     for(var i = 0; i < lines.length; i++){
         var line = lines[i].trim();
@@ -1258,12 +1535,24 @@ function parseConfig(text){
         if(!map) continue;
         if(map[key]){
             if(key === 'randomtrailers' || key === 'disablecookies') val = normBool(val);
-            setVal(map[key], val);
+            fields[map[key]] = val;
         } else if(unknown.indexOf(key) === -1){
             unknown.push(key);
         }
     }
-    var note = unknown.length ? '\n\nНе используются роутером: ' + unknown.join(', ') : '';
+    return {fields: fields, unknown: unknown};
+}
+
+function parseConfig(text){
+    if(!text) return;
+    // Clear everything an import can set: a 2.0 config must not inherit 3.0
+    // fields left over from an earlier import (mismatched handshake).
+    var k, r = confToFields(text);
+    for(k in CONF_IFACE_KEYS) setVal(CONF_IFACE_KEYS[k], '');
+    for(k in CONF_PEER_KEYS) setVal(CONF_PEER_KEYS[k], '');
+    for(k in r.fields) setVal(k, r.fields[k]);
+    renderTunnelRows();
+    var note = r.unknown.length ? '\n\nНе используются роутером: ' + r.unknown.join(', ') : '';
     alert('Конфиг импортирован. Проверьте поля и нажмите «Применить».' + note);
 }
 
@@ -1512,7 +1801,7 @@ function initTagList(fieldId, opts){
                     <div class="awg-list-head"><span id="conns_modal_title">Куда обращается устройство</span>
                         <span class="awg-list-x" title="Закрыть" onclick="closeConnsModal();">&times;</span></div>
                     <table width="100%" border="0" cellpadding="4" cellspacing="0" class="FormTable_table">
-                    <thead><tr><td width="38%">Адрес</td><td width="14%">Порт</td><td width="14%">Протокол</td><td width="16%">Соединений</td><td width="18%">Трафик</td></tr></thead>
+                    <thead><tr><td width="32%">Адрес</td><td width="12%">Порт</td><td width="12%">Протокол</td><td width="14%">Соединений</td><td width="14%">Трафик</td><td width="16%" class="tun_only" style="display:none;">Сервер</td></tr></thead>
                     <tbody id="conns_modal_rows"></tbody>
                     </table>
                     <div class="awg-list-foot"><input type="button" class="button_gen" value="Закрыть" onclick="closeConnsModal();">
@@ -1697,6 +1986,63 @@ function initTagList(fieldId, opts){
                 </tr>
                 </table>
 
+                <!-- ==================== SERVERS ==================== -->
+                <div class="awg-section">Серверы</div>
+                <div style="color:#888; font-size:11px; margin-bottom:6px;">
+                    Основной сервер настраивается выше. Дополнительные серверы работают одновременно с ним: устройствам
+                    с политикой «VPN (всё)» и секциям «Через VPN» можно выбрать свой сервер. Если у сервера задан
+                    резервный, при потере связи его трафик идёт через резервный и возвращается, когда связь восстановится
+                    (проверка раз в минуту).
+                </div>
+                <table width="100%" border="0" cellpadding="4" cellspacing="0" class="FormTable_table" id="awg_tunnels_table">
+                <thead><tr>
+                    <td width="22%">Название</td>
+                    <td width="24%">Адрес сервера</td>
+                    <td width="20%">Статус</td>
+                    <td width="18%">Резервный</td>
+                    <td width="16%"></td>
+                </tr></thead>
+                <tbody id="awg_tunnel_rows"></tbody>
+                </table>
+                <div style="margin-top:6px;">
+                    <input type="button" class="button_gen" value="+ Добавить сервер" onclick="addTunnel();">
+                    <span style="color:#888; font-size:11px; margin-left:8px;">До 7 дополнительных серверов: .conf, файл .vpn или ссылка vpn://.</span>
+                </div>
+                <div id="tunnel_modal" class="awg-list-modal" onclick="if(event.target === this) closeTunnelModal();">
+                <div class="awg-list-box">
+                    <div class="awg-list-head"><span id="tun_modal_title">Сервер</span>
+                        <span class="awg-list-x" title="Закрыть" onclick="closeTunnelModal();">&times;</span></div>
+                    <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
+                    <tr>
+                        <th width="22%">Название</th>
+                        <td><input type="text" class="input_20_table" id="tun_modal_name" maxlength="32"></td>
+                    </tr>
+                    <tr>
+                        <th>Импорт</th>
+                        <td>
+                            <input type="button" class="button_gen" value="Файл .conf / .vpn" onclick="importConfig(tunnelModalSetConf);">
+                            <div style="margin-top:6px;">
+                                <input type="text" class="input_32_table" id="tun_modal_link" style="width:60%;" placeholder="Или вставьте ссылку vpn://..." autocomplete="off">
+                                <input type="button" class="button_gen" value="Импорт ссылки" onclick="importVpnLink(getVal('tun_modal_link'), tunnelModalSetConf, 'tun_modal_link');">
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Конфиг</th>
+                        <td>
+                            <textarea id="tun_modal_conf" rows="16" spellcheck="false" autocomplete="off"
+                                style="width:97%; font-family:monospace; font-size:11px; background:#475A5F; color:#fff; border:1px solid #929EA1;"
+                                placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.8.1.2/32&#10;Jc = 4&#10;...&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = server.example.com:51820&#10;AllowedIPs = 0.0.0.0/0"></textarea>
+                            <div style="color:#666; font-size:11px; margin-top:3px;">Формат .conf из AmneziaVPN / AmneziaWG, версии 1.0-3.1. Table, PostUp и подобные строки роутер не использует.</div>
+                        </td>
+                    </tr>
+                    </table>
+                    <div class="awg-list-foot"><input type="button" class="button_gen" value="Готово" onclick="applyTunnelModal();">
+                        <input type="button" class="button_gen" value="Отмена" onclick="closeTunnelModal();">
+                        <span>Изменения сохраняются кнопкой «Применить» на странице.</span></div>
+                </div>
+                </div>
+
                 <!-- ==================== ROUTING ==================== -->
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
                 <thead><tr><td colspan="2">Политика маршрутизации</td></tr></thead>
@@ -1713,6 +2059,11 @@ function initTagList(fieldId, opts){
                         <span id="awg_active_rules" style="margin-left:12px; color:#666; font-size:11px;"></span>
                     </td>
                 </tr>
+                <tr class="tun_only" style="display:none;">
+                    <th>Сервер для «VPN (всё)»</th>
+                    <td><select id="default_tunnel" class="input_option tun_select"><option value="t0">Основной</option></select>
+                        <span style="color:#666; font-size:11px; margin-left:8px;">для политики по умолчанию и устройств без своего выбора</span></td>
+                </tr>
                 </table>
 
                 <div class="awg-section">Правила устройств</div>
@@ -1727,6 +2078,7 @@ function initTagList(fieldId, opts){
                     <td width="20%">MAC-адрес</td>
                     <td width="20%">Название устройства</td>
                     <td width="27%">Политика</td>
+                    <td width="18%" class="tun_only" style="display:none;">Сервер</td>
                     <td width="15%">Действие</td>
                 </tr></thead>
                 <tbody id="awg_client_rows">
@@ -1782,6 +2134,10 @@ function initTagList(fieldId, opts){
                     <div class="awg-list-head">Через VPN <span class="awg-list-subtitle">для устройств с политикой «VPN (гео)»</span>
                         <span class="awg-list-x" title="Закрыть" onclick="closeListModal();">&times;</span></div>
                     <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable">
+                <tr class="tun_only" style="display:none;">
+                    <th width="35%">Сервер</th>
+                    <td><select id="geo_tunnel" class="input_option tun_select"><option value="t0">Основной</option></select></td>
+                </tr>
                 <tr>
                     <th width="35%">Сервисы GeoIP<br><span style="font-weight:normal; font-size:11px; color:#888;">github.com/itdoginfo/allow-domains</span></th>
                     <td>

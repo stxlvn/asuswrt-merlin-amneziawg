@@ -9,6 +9,7 @@ simulated router, Merlin's httpd behaviour around it). These are the UI flows th
 
 Exits 0 with a note when Playwright is not installed (CI installs it).
 """
+import base64
 import json
 import os
 import socket
@@ -136,6 +137,33 @@ def main():
             s = srv.status()
             assert (s["op"]["name"], s["op"]["state"], s["doh_state"]) == ("save", "done", "active_vpn"), s
             wait_until(lambda: "Подключено" in badge(), 30, "Подключено after save")
+            checks += 1
+
+            # 5. A second server added in its dialog, chosen for "VPN (all)": saved, started
+            #    alone next to the main one, its status in the servers table.
+            key = lambda n: base64.b64encode(bytes([n]) * 32).decode()
+            page.click("input[value='+ Добавить сервер']")
+            page.fill("#tun_modal_name", "Германия")
+            page.fill("#tun_modal_conf", "[Interface]\nPrivateKey = %s\nAddress = 10.9.0.2/32\nJc = 4\n\n"
+                      "[Peer]\nPublicKey = %s\nEndpoint = de.example.com:51821\nAllowedIPs = 0.0.0.0/0\n" % (key(5), key(6)))
+            page.click("#tunnel_modal input[value='Готово']")
+            assert page.locator("#tunnel_modal").is_hidden()
+            assert "de.example.com:51821" in page.locator("#awg_tunnel_rows").text_content()
+            assert page.locator("#default_tunnel").is_visible()
+            page.select_option("#default_policy", "vpn_all")
+            page.select_option("#default_tunnel", "t1")
+            page.click("#btn_apply")
+            wait_until(reloaded, 240, "the page to reload after saving the second server")
+            sim = json.loads(srv.get("/__sim/state"))
+            st, cs = sim["state"], sim["settings"]
+            assert (cs.get("awg_tunnels"), cs.get("awg_t1_name"), cs.get("awg_default_tunnel")) == ("t1", "Германия", "t1"), cs
+            assert "awg1" in st["links"] and "awg0" in st["links"], st["links"]
+            assert {"fwmark": "0x200/0xf00", "lookup": "301", "prio": "98"} in st["rules"], st["rules"]
+            wait_until(lambda: "Подключено" in (page.locator("#tun_st_t1").text_content() or ""), 60, "the second server connected")
+            assert page.locator("#default_tunnel").input_value() == "t1"
+            if os.environ.get("AWG_WEBUI_SHOT"):
+                page.locator("#awg_tunnels_table").scroll_into_view_if_needed()
+                page.screenshot(path=os.environ["AWG_WEBUI_SHOT"], full_page=True)
             checks += 1
             browser.close()
     except Exception:

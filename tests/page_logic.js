@@ -40,7 +40,7 @@ function makeEnv(settings) {
         location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, dotPresetChanged, listOpts, openListModal, closeListModal, importVpnLink, renderConns, openConnsModal, addSection, deleteSection, userSections: () => userSections, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, dotPresetChanged, listOpts, openListModal, closeListModal, importVpnLink, renderConns, openConnsModal, addSection, deleteSection, userSections: () => userSections, addTunnel, openTunnelModal, applyTunnelModal, deleteTunnel, renameTunnel, tunnelMeta: () => tunnelMeta, extraTunnels: () => extraTunnels, updateTunnelStatus, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -370,6 +370,68 @@ function makeEnv(settings) {
     assert.strictEqual(api.cmpVersion('1.7.0', '1.7.0'), 0);
 }
 // --- AmneziaVPN vpn:// shares (built like the app: Qt qCompress = 4-byte size + zlib, base64url)
+// --- extra servers: shown as .conf, edited in a dialog, saved under awg_tN_*
+{
+    const key = (n) => Buffer.alloc(32, n).toString('base64');
+    const {api, ctx, el} = makeEnv({
+        awg_privatekey: key(1), awg_peer_pubkey: key(2), awg_peer_endpoint: 'main.example.com:51820',
+        awg_tunnels: 't2', awg_t2_name: 'Германия', awg_t2_privatekey: key(3), awg_t2_peer_pubkey: key(4),
+        awg_t2_peer_endpoint: 'de.example.com:51820', awg_t2_jc: '4', awg_t2_peer_allowedips: '0.0.0.0/0',
+        awg_t2_i1_b64: Buffer.from('<b 0x01><r 8>').toString('base64'), awg_t2_backup: 't0',
+        awg_default_tunnel: 't2', awg_geo_tunnel: 'gone',
+    });
+    api.loadSettings();
+    assert.deepStrictEqual(api.extraTunnels(), ['t2']);
+    assert.strictEqual(el('default_tunnel').value, 't2');
+    assert.strictEqual(el('geo_tunnel').value, 't0');              // unknown server -> main
+    assert.match(el('awg_tunnel_rows').innerHTML, /de\.example\.com:51820/);
+    api.openTunnelModal('t2');
+    const conf = el('tun_modal_conf').value;
+    assert.match(conf, /^\[Interface\]\nPrivateKey = /);
+    assert.match(conf, /\nJc = 4\nI1 = <b 0x01><r 8>\n/);
+    assert.match(conf, /\[Peer\][\s\S]*\nEndpoint = de\.example\.com:51820\n/);
+    assert.strictEqual(el('tun_modal_title').textContent, 'Сервер «Германия»');
+    // status per server
+    api.updateTunnelStatus({tunnels: [{id: 't2', running: true, link: 'down', via: 't0', transfer_rx: '1 KiB', transfer_tx: '2 KiB'}]});
+    assert.match(el('tun_st_t2').innerHTML, /Нет связи[\s\S]*через «Основной»/);
+    // a new server: the first free id, validated like the main one
+    api.addTunnel();
+    assert.strictEqual(el('tun_modal_title').textContent, 'Новый сервер');
+    el('tun_modal_conf').value = '[Interface]\nPrivateKey = nope\n[Peer]\nPublicKey = ' + key(6) + '\nEndpoint = nl.example.com:443\n';
+    api.applyTunnelModal();
+    assert.match(ctx.alerts.pop(), /Неверный формат ключа/);
+    assert.deepStrictEqual(api.extraTunnels(), ['t2']);
+    el('tun_modal_conf').value = '[Interface]\nPrivateKey = ' + key(5) + '\nAddress = 10.9.0.2/32\nRandomTrailers = true\nI2 = <r 4>\nPostUp = x\n\n' +
+        '[Peer]\nPublicKey = ' + key(6) + '\nEndpoint = nl.example.com:443\nAllowedIPs = 0.0.0.0/0, ::/0\n';
+    api.applyTunnelModal();
+    assert.match(ctx.alerts.pop(), /postup/);
+    assert.deepStrictEqual(api.extraTunnels(), ['t2', 't1']);
+    api.tunnelMeta().t0.backup = 't2';
+    api.renameTunnel('t0', 'Дом; NL');
+    api.deleteTunnel('t2');
+    assert.strictEqual(api.tunnelMeta().t0.backup, '');           // the backup went with it
+    api.saveSettings();
+    const cs = api.cs;
+    assert.strictEqual(cs.awg_tunnels, 't1');
+    assert.strictEqual(cs.awg_tunnel_name, 'Дом  NL');
+    assert.strictEqual(cs.awg_t1_name, 'Сервер 1');
+    assert.strictEqual(cs.awg_t1_privatekey, key(5));
+    assert.strictEqual(cs.awg_t1_peer_allowedips, '0.0.0.0/0,::/0');
+    assert.strictEqual(cs.awg_t1_random_trailers, 'on');
+    assert.strictEqual(Buffer.from(cs.awg_t1_i2_b64, 'base64').toString(), '<r 4>');
+    assert.strictEqual(cs.awg_t1_i1_b64, '');
+    assert.strictEqual(cs.awg_t2_privatekey, '');                  // removed server: keys cleared
+    assert.strictEqual(cs.awg_t2_name, '');
+    assert.strictEqual(cs.awg_default_tunnel, 't0');               // pointed at the removed one
+    assert.match(ctx.submitted, /^start_awgsaveconf_/);
+    // no extra servers: "none", not an empty value
+    const e2 = makeEnv({awg_privatekey: key(1), awg_peer_pubkey: key(2), awg_peer_endpoint: 'main.example.com:51820'});
+    e2.api.loadSettings();
+    e2.api.saveSettings();
+    assert.strictEqual(e2.api.cs.awg_tunnels, 'none');
+    assert.strictEqual(e2.api.cs.awg_tunnel_name, 'Основной');
+}
+
 (async () => {
     const zlib = require('zlib');
     const key = (n) => Buffer.alloc(32, n).toString('base64');

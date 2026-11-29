@@ -37,6 +37,7 @@ Other ARM Merlin routers should also work.
 - **Web UI** -- ROG-styled addon page integrated into router admin panel (VPN > AmneziaWG)
 - **Config import** -- upload a `.conf` file exported from the Amnezia VPN client (2.0, 3.0 and 3.1, MTU included)
 - **Per-device routing** -- assign VPN policy per device: `VPN All`, `VPN Geo`, `Direct`
+- **Several servers** -- up to 7 extra servers alongside the main one: a server per device and per list section, a backup server with automatic failover
 - **GeoIP service routing** -- IP ranges for Telegram, Discord, Meta, Cloudflare, etc. via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains)
 - **GeoSite domain routing** -- domain lists via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) + dnsmasq ipset
 - **Custom domains & IPs** -- manual domain and CIDR entries
@@ -199,6 +200,24 @@ in several modes: block beats direct, direct beats VPN. Lists update on a schedu
 
 Besides the three built-in sections you can add **your own** ("+ Add section"): a name, a mode and the same lists.
 Each section's lists are edited in a dialog; the page shows a one-line summary.
+
+### Several servers
+
+The main server is the "Configuration" form. Under "Servers" you can add up to 7 more (`.conf`, a `.vpn` file or a
+`vpn://` link; the config is edited as `.conf` text). All of them run at the same time, each with its own interface
+(`awg1`...`awg7`), routing table and mark. A server is chosen:
+
+- for a "VPN (all)" device -- in the "Server" column of the device rules ("default" = the server in the "Server for
+  "VPN (all)"" row, which also applies to the default policy);
+- for a "Through the VPN" section (the built-in one and your own) -- in the section's dialog, so different sections
+  can leave through different countries. A domain in two VPN sections takes the main server's section first, then
+  the servers in order.
+
+**Backup server.** When a server has a backup and is not working (no handshake or no data), its traffic goes through
+the backup until it works again; checked every minute, other servers' connections are not touched. Without a backup
+the traffic waits for the watchdog to restart the server; if the server cannot be started at all, its devices go
+direct. Saving restarts only a new or changed server, the watchdog only
+the broken one.
 
 ### Devices and connections
 

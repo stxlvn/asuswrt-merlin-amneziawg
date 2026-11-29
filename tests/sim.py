@@ -294,6 +294,8 @@ def ip(st, args):
         table = a[a.index("table") + 1] if "table" in a else "main"
         st["routes"].setdefault(table, [])
         spec = " ".join(a[2:a.index("table")] if "table" in a else a[2:])
+        if a[1] == "replace":   # replaces the route to the same destination
+            st["routes"][table] = [x for x in st["routes"][table] if x.split()[0] != spec.split()[0]]
         if spec not in st["routes"][table]:
             st["routes"][table].append(spec)
         return 0
@@ -332,8 +334,9 @@ def ip(st, args):
 
 
 # ---------------------------------------------------------------- awg
-def conf_value(st, key):
-    for line in st["conf"].splitlines():
+def conf_value(st, key, dev=None):
+    text = st.get("confs", {}).get(dev, st["conf"]) if dev else st["conf"]
+    for line in text.splitlines():
         if line.split("=")[0].strip() == key:
             return line.split("=", 1)[1].strip()
     return ""
@@ -348,18 +351,19 @@ def awg(st, args):
             return 1
         with open(args[2], encoding="utf-8") as f:
             st["conf"] = f.read()
+        st.setdefault("confs", {})[args[1]] = st["conf"]
         return 0
     if args[:1] == ["show"]:
         dev = args[1]
         if dev not in st["links"]:
             return 1
         what = args[2] if len(args) > 2 else ""
-        pub = conf_value(st, "PublicKey") or "(none)"
-        ep = conf_value(st, "Endpoint")
+        pub = conf_value(st, "PublicKey", dev) or "(none)"
+        ep = conf_value(st, "Endpoint", dev)
         host, _, port = ep.rpartition(":")
         if host and not host.replace(".", "").isdigit():
             host = "203.0.113.5"
-        hs_age = env("HS_AGE", "5")
+        hs_age = env("HS_AGE_" + dev, env("HS_AGE", "5"))
         hs = 0 if hs_age == "never" else int(time.time()) - int(hs_age)
         hs = max(hs, st.get("hs_nudged", 0))
         if what == "latest-handshakes":

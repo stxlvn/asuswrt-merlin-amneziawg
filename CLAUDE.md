@@ -184,6 +184,17 @@ userspace operation unconditionally.
   VPN policy, written by fw_apply) or while `doh.active` (whole-network encrypted DNS, tunnel or not); re-applied by
   tunnel_down, DoH (de)activation and firewall_restart. Guard lines `address=/<DoH names, use-application-dns.net,
   mask.icloud.com>/` (NXDOMAIN) come from our include (tunnel) and from dnsmasq.postconf (whole network).
+- Tunnels: t0 = the main one (keys `awg_*`, `awg0`, table 300, mark 0x100, the single-tunnel paths); t1..t7 =
+  extra servers (`awg_tunnels="t1,t2"`, "none" = none; keys `awg_tN_<same field>`, `awg<N>`, policy table 300+N,
+  own table 400+N, mark (N+1)<<8, mask 0xf00). `tun_select <id>` points IFACE/CONF/RT_*/MARK/DATA_FILE/TSET_* and
+  `tset <field>` at one tunnel; always `tun_select t0` again after a loop. Marked traffic looks up the policy table,
+  traffic from a tunnel address its own table (so probes/pings leave through the right interface). Choice: device
+  rule 5th field (awg_clients), `awg_default_tunnel`, `awg_geo_tunnel` (built-in VPN section), `awg_sec_<id>_tunnel`;
+  each running tunnel has its own ipsets (`awg_geo[_tN]`, `awg_dns[_tN]`, dnsmasq tag `vpn:tN`, t0 first wins).
+  Failover (`failover_check`, status_refresh/watchdog): `awg_backup`/`awg_tN_backup`; while a tunnel is not
+  healthy and its backup is, its policy table routes via the backup (`$RUN_DIR/failover_tN`). Extra tunnels never
+  roll the main one back; saveconf/watchdog restart only the extra tunnel that changed or broke. Status `tunnels[]`.
+  The page edits extra servers as .conf text (`confToFields` / `tunnelConfFromSettings`), selects `.tun_select`.
 - Status: `/www/user/awg_status.htm`, JSON from one awk program with proper escaping, written atomically.
 - Log: `/tmp/amneziawg/amneziawg.log` (+ syslog tag `amneziawg`); daemon stderr in `/tmp/amneziawg/daemon.log`
   (`LOG_LEVEL=error`, so a Go runtime crash is no longer lost to /dev/null).
@@ -211,8 +222,9 @@ SHA-256 (GitHub API asset digest, or the release's `SHA256SUMS`), stops/starts a
 
 ### Routing model
 Three policies per device: `vpn_all`, `vpn_geo`, `direct`, matched by MAC (preferred) or IP; the default policy
-applies to everyone else. Route table 300 (`default dev awg0`), `ip rule fwmark 0x100/0x100 lookup 300 prio 98`,
-`ip rule from <awg0 addr> lookup 300 prio 100`.
+applies to everyone else. Per tunnel N: route tables 300+N and 400+N (`default dev awgN`), `ip rule fwmark
+<(N+1)<<8>/0xf00 lookup 300+N prio 98`, `ip rule from <awgN addr> lookup 400+N prio 100` (<= 2.0.x: mask 0x100,
+`from` also into 300; rules_del removes both).
 
 ### GeoIP/GeoSite source
 Lists come from [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) (plain text, one entry per

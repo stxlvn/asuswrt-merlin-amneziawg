@@ -232,9 +232,9 @@ class TestHelpers(Base):
                                         "bad,X,vpn_all,;192.168.50.12,PC,vpn_geo,"})
         res = r.fn("clients_rules")
         self.assertEqual(res.stdout.splitlines(), [
-            "direct mac AA:BB:CC:DD:EE:01 Phone",
-            "vpn_all ip 192.168.50.10 TV",
-            "vpn_geo ip 192.168.50.12 PC",
+            "direct mac AA:BB:CC:DD:EE:01 t0 Phone",
+            "vpn_all ip 192.168.50.10 t0 TV",
+            "vpn_geo ip 192.168.50.12 t0 PC",
         ], res.stderr)
 
 
@@ -346,12 +346,12 @@ class TestTunnel(Base):
         self.assertEqual(st["daemon_env"]["LOG_LEVEL"], "error")
         self.assertEqual(st["daemon_env"]["GOMEMLIMIT"], "200MiB")
         self.assertIn("default dev awg0", st["routes"]["300"])
-        self.assertIn({"fwmark": "0x100/0x100", "lookup": "300", "prio": "98"}, st["rules"])
-        self.assertIn({"from": "10.8.1.2", "lookup": "300", "prio": "100"}, st["rules"])
-        self.assertIn("-i awg0 -j AWG_IN", st["ipt"]["filter"]["INPUT"])
+        self.assertIn({"fwmark": "0x100/0xf00", "lookup": "300", "prio": "98"}, st["rules"])
+        self.assertIn({"from": "10.8.1.2", "lookup": "400", "prio": "100"}, st["rules"])
+        self.assertIn("-i awg+ -j AWG_IN", st["ipt"]["filter"]["INPUT"])
         self.assertIn("-j AWG_FWD", st["ipt"]["filter"]["FORWARD"])
         self.assertIn("-i br+ -j AWG", st["ipt"]["mangle"]["PREROUTING"])
-        self.assertIn("-o awg0 -j AWG_NAT", st["ipt"]["nat"]["POSTROUTING"])
+        self.assertIn("-o awg+ -j AWG_NAT", st["ipt"]["nat"]["POSTROUTING"])
         self.assertEqual(chain(st, "nat", "AWG_NAT"), ["-j MASQUERADE"])
         self.assertIn("awg_watchdog", st["cron"])
         self.assertEqual(r.read(os.path.join(r.p["SYS_ROOT"], "proc/sys/net/ipv4/conf/all/rp_filter")).strip(), "2")
@@ -387,7 +387,7 @@ class TestTunnel(Base):
             "awg_geoip_services": "telegram",
         })
         awg = chain(r.state(), "mangle", "AWG")
-        mark = "-j MARK --set-xmark 0x100/0x100"
+        mark = "-j MARK --set-xmark 0x100/0xf00"
         # Exclusions first: router itself, every connected subnet except the
         # tunnel's own (WAN-side, LAN, guest bridge), multicast, DHCP/NTP,
         # the VPN server.
@@ -417,14 +417,14 @@ class TestTunnel(Base):
         r = self.started({"awg_default_policy": "vpn_all"})
         fwd_rules = chain(r.state(), "filter", "AWG_FWD")
         # the DoT/DoQ/DoH rejects live in AWG_DNSF, hooked into FORWARD before AWG_FWD
-        # (it ends with "-o awg0 -j ACCEPT")
+        # (it ends with "-o awg+ -j ACCEPT")
         fwd = r.state()["ipt"]["filter"]["FORWARD"]
         self.assertLess(fwd.index("-i br+ -j AWG_DNSF"), fwd.index("-j AWG_FWD"), fwd)
         dnsf = chain(r.state(), "filter", "AWG_DNSF")
         self.assertIn("-p tcp --dport 853 -j REJECT", dnsf)
         self.assertIn("-d 1.1.1.1 -p tcp --dport 443 -j REJECT", dnsf)
-        self.assertEqual(fwd_rules[0], "-o awg0 -p udp --dport 443 -j REJECT")
-        self.assertIn("-i awg0 -j DROP", fwd_rules)
+        self.assertEqual(fwd_rules[0], "-o awg+ -p udp --dport 443 -j REJECT")
+        self.assertIn("-i awg+ -j DROP", fwd_rules)
         self.assertEqual(chain(r.state(), "filter", "AWG_IN"),
                          ["-m state --state RELATED,ESTABLISHED -j ACCEPT", "-j DROP"])
         self.assertEqual(chain(r.state(), "nat", "AWG_DNS"), [
@@ -461,7 +461,7 @@ class TestTunnel(Base):
         mangle = chain(r.state(), "mangle", "AWG")
         ret_ip = mangle.index("-m set --match-set awg_dgeo dst -j RETURN")
         ret_dns = mangle.index("-m set --match-set awg_ddns dst -j RETURN")
-        mark = mangle.index("-j MARK --set-xmark 0x100/0x100")          # the vpn_all default
+        mark = mangle.index("-j MARK --set-xmark 0x100/0xf00")          # the vpn_all default
         self.assertLess(max(ret_ip, ret_dns), mark, mangle)
         self.assertEqual(r.state()["sets"]["awg_dgeo"]["entries"], ["203.0.113.0/24"])
         inc = self.include(r)
@@ -719,13 +719,111 @@ class TestTunnel(Base):
         d10, d11 = devs["192.168.50.10"], devs["192.168.50.11"]
         self.assertEqual((d10["name"], d10["mac"], d10["vpn"], d10["direct"], d10["vpn_bytes"]),
                          ("iphone-misha", "AA:BB:CC:00:00:10", 3, 0, 10300))
-        self.assertEqual(d10["top"][0], {"dst": "142.250.74.14", "port": "443", "proto": "tcp", "n": 2, "bytes": 10300})
+        self.assertEqual(d10["top"][0], {"dst": "142.250.74.14", "port": "443", "proto": "tcp", "n": 2, "bytes": 10300, "tunnel": "t0"})
         self.assertEqual(d10["top"][1]["dst"], "1.1.1.1")
         self.assertEqual((d11["name"], d11["vpn"], d11["direct"], d11["top"]), ("PS5", 0, 1, []))
         # on demand from the page, quietly (no operation in the status)
         os.remove(os.path.join(r.p["WWW_DIR"], "awg_conns.htm"))
         r.run("service_event", "start", "awgconns_x1")
         self.assertTrue(os.path.exists(os.path.join(r.p["WWW_DIR"], "awg_conns.htm")))
+
+    def test_two_tunnels_devices_and_sections_choose(self):
+        r = self.started({"awg_default_policy": "vpn_geo", "awg_geo_custom_domains": "main-list.example.com",
+                          "awg_tunnels": "t1", "awg_t1_name": "Германия", "awg_t1_privatekey": KEY_C,
+                          "awg_t1_peer_pubkey": KEY_D, "awg_t1_peer_endpoint": "203.0.113.9:51821",
+                          "awg_t1_address": "10.9.0.2/32", "awg_t1_peer_allowedips": "0.0.0.0/0",
+                          "awg_clients": "192.168.50.20,TV,vpn_all,AA:BB:CC:DD:EE:20,t1;192.168.50.21,PC,vpn_all,,",
+                          "awg_sections": "c1", "awg_sec_c1_mode": "vpn", "awg_sec_c1_tunnel": "t1",
+                          "awg_sec_c1_domains": "second-list.example.com"})
+        st = r.state()
+        self.assertIn("awg1", st["links"])
+        self.assertIn("default dev awg1", st["routes"]["301"])
+        self.assertIn("default dev awg1", st["routes"]["401"])
+        self.assertIn({"fwmark": "0x200/0xf00", "lookup": "301", "prio": "98"}, st["rules"])
+        self.assertIn({"from": "10.9.0.2", "lookup": "401", "prio": "100"}, st["rules"])
+        self.assertIn({"fwmark": "0x100/0xf00", "lookup": "300", "prio": "98"}, st["rules"])
+        mangle = chain(st, "mangle", "AWG")
+        self.assertIn("-m mac --mac-source AA:BB:CC:DD:EE:20 -j MARK --set-xmark 0x200/0xf00", mangle)   # TV -> t1
+        self.assertIn("-s 192.168.50.21 -j MARK --set-xmark 0x100/0xf00", mangle)                       # PC -> default
+        self.assertIn("-d 198.51.100.7 -j RETURN", mangle)     # both servers stay outside the tunnels
+        self.assertIn("-d 203.0.113.9 -j RETURN", mangle)
+        geo = chain(st, "mangle", "AWG_GEO")
+        self.assertEqual(geo[:2], ["-m set --match-set awg_geo dst -j MARK --set-xmark 0x100/0xf00",
+                                   "-m set --match-set awg_geo dst -j RETURN"])
+        self.assertIn("-m set --match-set awg_dns_t1 dst -j MARK --set-xmark 0x200/0xf00", geo)
+        inc = r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf"))
+        self.assertIn("ipset=/main-list.example.com/awg_dns\n", inc)
+        self.assertIn("ipset=/second-list.example.com/awg_dns_t1\n", inc)
+        self.assertIn("Tunnel 'Германия' (awg1) started", r.log())
+        r.run("stop")
+        st = r.state()
+        self.assertEqual(st["links"], {})
+        self.assertEqual(st["rules"], [])
+        self.assertNotIn("awg_geo_t1", st["sets"])
+
+    TWO = {"awg_tunnel_name": "Основной", "awg_tunnels": "t1", "awg_t1_name": "Резерв", "awg_t1_privatekey": KEY_C,
+           "awg_t1_peer_pubkey": KEY_D, "awg_t1_peer_endpoint": "203.0.113.9:51821", "awg_t1_address": "10.9.0.2/32",
+           "awg_t1_peer_allowedips": "0.0.0.0/0"}
+
+    def test_failover_to_the_backup_tunnel_and_back(self):
+        r = self.started(dict(self.TWO, awg_default_policy="vpn_all", awg_backup="t1"))
+        dead = {"SIM_HS_AGE_awg0": "500", "SIM_PING_RC": "1"}
+        r.run("status_refresh", extra=dead)
+        self.assertEqual(r.state()["routes"]["300"], ["default dev awg1"])         # marked traffic -> backup
+        self.assertEqual(r.state()["routes"]["400"], ["default dev awg0"])         # its own table stays
+        self.assertIn("Failover: 'Основной' is not working, its traffic goes through 'Резерв'", r.log())
+        tuns = {t["id"]: t for t in r.status()["tunnels"]}
+        self.assertEqual((tuns["t0"]["link"], tuns["t0"]["via"], tuns["t0"]["backup"]), ("down", "t1", "t1"))
+        self.assertEqual((tuns["t1"]["name"], tuns["t1"]["link"], tuns["t1"]["endpoint"]), ("Резерв", "up", "203.0.113.9:51821"))
+        r.run("status_refresh", extra=dead)                                        # no repeated switching
+        self.assertEqual(r.log().count("Failover: 'Основной' is not working"), 1)
+        r.run("status_refresh")
+        self.assertEqual(r.state()["routes"]["300"], ["default dev awg0"])
+        self.assertIn("Failover: 'Основной' works again", r.log())
+        self.assertEqual({t["id"]: t for t in r.status()["tunnels"]}["t0"]["via"], "")
+
+    def test_no_backup_no_failover(self):
+        r = self.started(dict(self.TWO, awg_default_policy="vpn_all"))
+        r.run("status_refresh", extra={"SIM_HS_AGE_awg0": "500", "SIM_PING_RC": "1"})
+        self.assertEqual(r.state()["routes"]["300"], ["default dev awg0"])
+        self.assertNotIn("Failover", r.log())
+
+    def test_watchdog_restarts_only_the_broken_extra_tunnel(self):
+        r = self.started(dict(self.TWO, awg_default_policy="vpn_all"))
+        r.reset_calls()
+        r.run("watchdog", extra={"SIM_HS_AGE_awg1": "500", "SIM_PING_RC": "1"})
+        daemons = [c for c in r.calls() if c.startswith("amneziawg-go")]
+        self.assertEqual(daemons, ["amneziawg-go awg1"], r.log())
+        self.assertIn("tunnel 'Резерв' (awg1): no handshake", r.log())
+        self.assertIn("awg0", r.state()["links"])
+
+    def test_save_adds_changes_and_removes_extra_tunnels(self):
+        r = self.started({"awg_default_policy": "vpn_all"})
+        r.set_settings(dict(BASE, awg_default_policy="vpn_all", **self.TWO))
+        r.reset_calls()
+        r.run("service_event", "start", "awgsaveconf_a1")
+        self.assertIn("awg1", r.state()["links"])
+        self.assertEqual([c for c in r.calls() if c.startswith("amneziawg-go")], ["amneziawg-go awg1"])   # main untouched
+        r.set_settings(dict(BASE, awg_default_policy="vpn_all", **dict(self.TWO, awg_t1_peer_endpoint="203.0.113.10:51821")))
+        r.reset_calls()
+        r.run("service_event", "start", "awgsaveconf_a2")
+        self.assertEqual([c for c in r.calls() if c.startswith("amneziawg-go")], ["amneziawg-go awg1"])
+        self.assertIn("Tunnel 'Резерв' changed, restarting it", r.log())
+        r.set_settings(dict(BASE, awg_default_policy="vpn_all", awg_tunnels="none"))
+        r.run("service_event", "start", "awgsaveconf_a3")
+        self.assertNotIn("awg1", r.state()["links"])
+        self.assertIn("awg0", r.state()["links"])
+        self.assertIn("Tunnel awg1 removed", r.log())
+
+    def test_extra_tunnel_that_fails_is_left_down(self):
+        r = self.started({"awg_default_policy": "vpn_all", "awg_tunnels": "t1",
+                          "awg_t1_privatekey": "broken", "awg_t1_peer_pubkey": KEY_D,
+                          "awg_t1_peer_endpoint": "203.0.113.9:51821"})
+        st = r.state()
+        self.assertIn("awg0", st["links"])
+        self.assertNotIn("awg1", st["links"])
+        self.assertIn("did not start", r.log())
+        self.assertTrue(r.status()["running"])
 
     def test_status_refresh_nudges_an_idle_tunnel(self):
         r = self.started()
