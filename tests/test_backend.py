@@ -26,7 +26,7 @@ WIN = os.name == "nt"
 
 STUBS = ["iptables", "ip6tables", "ipset", "ip", "nvram", "cru", "logger", "service", "pidof",
          "killall", "lsmod", "rmmod", "modprobe", "mknod", "mount", "umount", "ping", "nslookup",
-         "curl", "conntrack", "sleep", "netstat", "opkg"]
+         "curl", "conntrack", "sleep", "netstat", "opkg", "dnsmasq", "openssl"]
 
 KEY_A = base64.b64encode(bytes(range(32))).decode()
 KEY_B = base64.b64encode(bytes(range(1, 33))).decode()
@@ -416,9 +416,13 @@ class TestTunnel(Base):
     def test_filter_chain_order_and_dns(self):
         r = self.started({"awg_default_policy": "vpn_all"})
         fwd_rules = chain(r.state(), "filter", "AWG_FWD")
-        acc = fwd_rules.index("-o awg0 -j ACCEPT")
-        doh = [i for i, x in enumerate(fwd_rules) if "--dport 853" in x or "-d 1.1.1.1" in x]
-        self.assertTrue(doh and max(doh) < acc, fwd_rules)
+        # the DoT/DoQ/DoH rejects live in AWG_DNSF, hooked into FORWARD before AWG_FWD
+        # (it ends with "-o awg0 -j ACCEPT")
+        fwd = r.state()["ipt"]["filter"]["FORWARD"]
+        self.assertLess(fwd.index("-i br+ -j AWG_DNSF"), fwd.index("-j AWG_FWD"), fwd)
+        dnsf = chain(r.state(), "filter", "AWG_DNSF")
+        self.assertIn("-p tcp --dport 853 -j REJECT", dnsf)
+        self.assertIn("-d 1.1.1.1 -p tcp --dport 443 -j REJECT", dnsf)
         self.assertEqual(fwd_rules[0], "-o awg0 -p udp --dport 443 -j REJECT")
         self.assertIn("-i awg0 -j DROP", fwd_rules)
         self.assertEqual(chain(r.state(), "filter", "AWG_IN"),
@@ -426,9 +430,24 @@ class TestTunnel(Base):
         self.assertEqual(chain(r.state(), "nat", "AWG_DNS"), [
             "-p udp --dport 53 -j REDIRECT --to-ports 53", "-p tcp --dport 53 -j REDIRECT --to-ports 53"])
 
+    def test_dns_bypass_guard(self):
+        # vpn_all only, no domain lists: the include still carries the guard
+        r = self.started({"awg_default_policy": "vpn_all"})
+        inc = r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf"))
+        self.assertIn("address=/use-application-dns.net/\n", inc)          # Firefox DoH canary
+        self.assertIn("address=/mask.icloud.com/mask-h2.icloud.com/\n", inc)  # iCloud Private Relay
+        self.assertRegex(inc, r"address=/dns\.google/[^\n]*/cloudflare-dns\.com/")
+        self.assertNotIn("ipset=", inc)
+        self.assertIn("conf-file=", r.read(r.p["DNSMASQ_INCLUDE"]))
+        self.assertIn("-p udp --dport 853 -j REJECT", chain(r.state(), "filter", "AWG_DNSF"))   # DoQ
+        r.run("stop")
+        self.assertFalse(os.path.exists(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf")))
+
     def test_direct_default_has_no_dns_enforcement(self):
         r = self.started({"awg_default_policy": "direct"})
-        self.assertEqual(chain(r.state(), "nat", "AWG_DNS"), [])
+        # nothing to intercept for: the interception chains do not exist at all
+        self.assertIsNone(chain(r.state(), "nat", "AWG_DNS"))
+        self.assertIsNone(chain(r.state(), "filter", "AWG_DNSF"))
         self.assertFalse(any("853" in x for x in chain(r.state(), "filter", "AWG_FWD")))
 
     def test_geoip_selection_is_honoured(self):
@@ -494,6 +513,11 @@ class TestTunnel(Base):
             "-m mac --mac-source AA:BB:CC:DD:EE:01 " + rej,
             "-m set --match-set awg_dns6 dst " + rej,
         ])
+        # DNS cannot be redirected over IPv6: refused, devices fall back to IPv4
+        self.assertEqual(st["ip6t"]["filter"]["AWG_DNS6"], [
+            "-p udp --dport 53 " + rej, "-p tcp --dport 53 " + rej,
+            "-p tcp --dport 853 " + rej, "-p udp --dport 853 " + rej])
+        self.assertEqual(st["ip6t"]["filter"]["FORWARD"][0], "-i br+ -j AWG_DNS6")
         r.run("stop")
         st = r.state()
         self.assertNotIn("AWG6", st["ip6t"]["filter"])
@@ -548,6 +572,60 @@ class TestTunnel(Base):
         r.reset_calls()
         r.run("watchdog", extra={"SIM_HS_AGE": "250", "SIM_PING_RC": "1"})   # ICMP filtered
         self.assertFalse([c for c in r.calls() if c.startswith("amneziawg-go")], r.log())
+
+    def test_config_protocol_detection(self):
+        cases = [
+            ({}, ""),
+            ({"awg_jc": "4", "awg_s1": "10", "awg_h1": "1"}, "1.0"),
+            ({"awg_jc": "4", "awg_i1_b64": b64("<r 8>")}, "1.5"),
+            ({"awg_jc": "4", "awg_s3": "20"}, "2.0"),
+            ({"awg_jc": "4", "awg_h1": "100-200"}, "2.0"),
+            ({"awg_s3": "20", "awg_rekey_after": "120-180"}, "3.0"),
+            ({"awg_header_protection_key": KEY_C, "awg_random_trailers": "on"}, "3.1"),
+        ]
+        for settings, want in cases:
+            r = self.router(dict(BASE, **settings))
+            self.assertEqual(r.fn("config_protocol").stdout.strip(), want, settings)
+
+    def test_manual_start_rolls_back_when_data_does_not_pass(self):
+        # handshakes complete, data is dropped: e.g. a 2.0 config against a 1.x server
+        r = self.router(dict(BASE, awg_jc="4", awg_s3="20", awg_s4="10"))
+        res = r.run("start", extra={"SIM_DATA_FAIL": "1"}, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no data passes through the tunnel", r.log())
+        self.assertIn("this config is for AmneziaWG 2.0", r.log())
+        self.assertFalse(r.status()["running"])
+
+    def test_split_allowed_ips_cannot_be_probed(self):
+        r = self.router(dict(BASE, awg_peer_allowedips="10.8.0.0/24"))
+        r.run("start", extra={"SIM_DATA_FAIL": "1"})
+        self.assertEqual(r.status()["link"], "up")
+        self.assertNotIn("data passes", r.log())
+
+    def test_watchdog_finds_and_clears_no_data(self):
+        r = self.started({"awg_s3": "20"})
+        self.assertIn("handshake with the server is fresh, data passes", r.log())
+        self.assertEqual(r.status()["awg_protocol"], "2.0")
+        r.write("tmp/amneziawg/data", "1 ok\n")                 # last verdict long ago
+        r.reset_calls()
+        r.run("watchdog", extra={"SIM_DATA_FAIL": "1"})
+        self.assertEqual(r.status()["link"], "nodata")
+        self.assertIn("WARNING: the server answers handshakes but no data passes", r.log())
+        # a config mismatch is not fixed by restarting: no restart loop
+        self.assertFalse([c for c in r.calls() if c.startswith("amneziawg-go")])
+        r.run("watchdog")
+        self.assertEqual(r.status()["link"], "up")
+        self.assertIn("Data passes through the tunnel again", r.log())
+
+    def test_rx_growth_counts_as_data(self):
+        r = self.started()
+        r.write("tmp/amneziawg/data", "1 fail\n")
+        r.run("status_refresh", extra={"SIM_RX": "1000"})
+        self.assertEqual(r.status()["link"], "nodata")
+        r.run("status_refresh", extra={"SIM_RX": "3000"})       # handshakes only: not data
+        self.assertEqual(r.status()["link"], "nodata")
+        r.run("status_refresh", extra={"SIM_RX": "90000"})
+        self.assertEqual(r.status()["link"], "up")
 
     def test_watchdog_keeps_healthy_tunnel(self):
         r = self.started()
@@ -644,8 +722,12 @@ class TestInstall(Base):
         self.assertFalse(os.path.exists(r.p["ADDON_DIR"]))
 
 
-DOH = dict(BASE, awg_doh="1", awg_doh_url="https://cloudflare-dns.com/dns-query",
+# whole-network scope: the dnsmasq.postconf mechanics
+DOH = dict(BASE, awg_doh="1", awg_doh_all="1", awg_doh_url="https://cloudflare-dns.com/dns-query",
            awg_doh_url2="https://dns.google/dns-query")
+# VPN scope: domains of the VPN lists + "VPN (all)" devices only
+DOH_VPN = dict(DOH, awg_doh_all="0", awg_default_policy="vpn_geo", awg_geosite_services="youtube",
+               awg_clients="192.168.50.20,TV,vpn_all,AA:BB:CC:DD:EE:20")
 # What the firmware writes into dnsmasq.conf besides our part: an upstream by
 # address (from dnsmasq.conf.add) and a domain-specific one.
 REGEN = {"SIM_DNSMASQ_REGEN": "1", "SIM_DNSMASQ_EXTRA": "server=8.8.4.4\nserver=/corp.lan/192.168.1.5\n"}
@@ -770,7 +852,7 @@ class TestDoH(Base):
         os.remove(os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf"))
         self.save(r)
         self.assertEqual(r.status()["doh_state"], "error")
-        self.assertIn("did not take the DoH servers", r.log())
+        self.assertIn("did not take the encrypted DNS servers", r.log())
 
     def test_install_failure_keeps_normal_dns(self):
         r = self.doh_router()
@@ -806,6 +888,129 @@ class TestDoH(Base):
         self.assertNotIn("amneziawg.sh", r.read(os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf")))
         self.assertEqual(r.state()["doh"], {})
 
+    def vpn_scope_router(self, settings=None):
+        r = self.doh_router(settings or DOH_VPN)
+        r.run("update_geo")
+        r.run("start", extra=REGEN)
+        self.save(r)
+        return r
+
+    def test_vpn_scope_encrypts_vpn_domains_and_vpn_all_devices_only(self):
+        r = self.vpn_scope_router()
+        s = r.status()
+        self.assertEqual(s["doh_state"], "active_vpn", r.log())
+        # the rest of the network keeps the normal servers
+        self.assertIn("servers-file=/tmp/resolv.dnsmasq", self.active_conf(r))
+        inc = r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf"))
+        self.assertRegex(inc, r"server=/[^\n]*youtube\.com[^\n]*/127\.0\.0\.1#5153\n")
+        self.assertRegex(inc, r"server=/[^\n]*youtube\.com[^\n]*/127\.0\.0\.1#5154\n")
+        # "VPN (all)" devices: own dnsmasq on the proxies, their DNS redirected to it
+        conf2 = r.state()["dnsmasq2"]
+        self.assertIn("servers-file=%s/doh.servers" % r.p["RUN_DIR"], conf2)
+        self.assertIn("conf-file=%s/dnsmasq_awg.conf" % r.p["AWG_DIR"], conf2)
+        self.assertIn("server=//127.0.0.1", conf2)
+        nat = r.state()["ipt"]["nat"]["AWG_DNS"]
+        self.assertIn("-m mac --mac-source AA:BB:CC:DD:EE:20 -p udp --dport 53 -j REDIRECT --to-ports 5355", nat)
+        self.assertEqual(nat[-1], "-p tcp --dport 53 -j REDIRECT --to-ports 53")   # everyone else
+        self.assertIn("-p udp --dport 5355 -j ACCEPT", r.state()["ipt"]["filter"]["AWG_LDNS"])
+        # stop: second dnsmasq gone
+        r.run("stop", extra=REGEN)
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "dnsmasq_vpn.pid")))
+
+    def test_vpn_scope_fallback_drops_encrypted_parts(self):
+        r = self.vpn_scope_router()
+        for _ in range(2):
+            r.run("doh_check", extra=dict(REGEN, SIM_DOH_FAIL="1"))
+        self.assertEqual(r.status()["doh_state"], "fallback")
+        inc = r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf"))
+        self.assertNotIn("127.0.0.1#515", inc)
+        self.assertNotIn("5355", " ".join(r.state()["ipt"]["nat"]["AWG_DNS"]))
+
+    def test_vpn_dnsmasq_failure_keeps_dns_working(self):
+        r = self.doh_router(DOH_VPN)
+        r.run("update_geo")
+        r.run("start", extra=REGEN)
+        self.save(r, extra={"SIM_DNSMASQ_FAIL": "1"})
+        self.assertIn("dnsmasq did not start", r.log())
+        self.assertNotIn("5355", " ".join(r.state()["ipt"]["nat"]["AWG_DNS"]))   # no redirect into nothing
+
+    def test_scope_switch_to_whole_network(self):
+        r = self.vpn_scope_router()
+        r.set_settings(dict(DOH_VPN, awg_doh_all="1"))
+        self.save(r, "t2")
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        self.assertIn("doh.servers", self.active_conf(r))
+        self.assertNotIn("127.0.0.1#515", r.read(os.path.join(r.p["AWG_DIR"], "dnsmasq_awg.conf")))
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "dnsmasq_vpn.pid")))
+
+    def dot_router(self, settings):
+        r = self.doh_router(dict(DOH, awg_dns_proto="dot", **settings))
+        os.makedirs(os.path.join(r.p["SYS_ROOT"], "usr", "sbin"), exist_ok=True)
+        r._stub(os.path.join(r.p["SYS_ROOT"], "usr", "sbin", "stubby"), "stubby")   # the firmware's stubby
+        return r
+
+    def test_dot_whole_network_with_firmware_stubby(self):
+        r = self.dot_router({"awg_dot_server": "1.1.1.1#cloudflare-dns.com", "awg_dot_server2": "dns.google"})
+        self.save(r)
+        doh = self.wait_proxies(r, ["5153"])
+        self.assertEqual(doh["5153"]["stubby"], [["1.1.1.1", "cloudflare-dns.com"], ["104.16.248.249", "dns.google"]])
+        yml = r.read(os.path.join(r.p["RUN_DIR"], "stubby.yml"))
+        self.assertIn("tls_authentication: GETDNS_AUTHENTICATION_REQUIRED", yml)
+        self.assertIn("  - 127.0.0.1@5153", yml)
+        self.assertEqual(r.read(r.p["RUN_DIR"] + "/doh.servers"), "server=127.0.0.1#5153\n")
+        s = r.status()
+        self.assertEqual((s["doh_state"], s["doh_proto"]), ("active", "dot"), r.log())
+        self.assertFalse(os.path.exists(os.path.join(r.bindir, "https-dns-proxy")))   # nothing installed
+        self.assertTrue([c for c in r.calls() if c.startswith("openssl s_client -connect 1.1.1.1:853")])
+
+    def test_dot_unreachable_falls_back(self):
+        r = self.dot_router({"awg_dot_server": "9.9.9.9#dns.quad9.net", "awg_dot_server2": "none"})
+        self.save(r, extra={"SIM_DOT_FAIL": "1"})
+        self.assertEqual(r.status()["doh_state"], "fallback")
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))   # dnsmasq never switched
+
+    def test_whole_network_intercepts_dns_with_the_tunnel_stopped(self):
+        r = self.doh_router()                      # tunnel never started
+        self.save(r)
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        st = r.state()
+        self.assertIn("-i br+ -j AWG_DNS", st["ipt"]["nat"]["PREROUTING"])
+        self.assertEqual(chain(st, "nat", "AWG_DNS"), [
+            "-p udp --dport 53 -j REDIRECT --to-ports 53", "-p tcp --dport 53 -j REDIRECT --to-ports 53"])
+        self.assertIn("-p tcp --dport 853 -j REJECT", chain(st, "filter", "AWG_DNSF"))
+        conf = self.active_conf(r)
+        self.assertIn("address=/use-application-dns.net/", conf)              # guard via postconf
+        self.assertIn("address=/mask.icloud.com/mask-h2.icloud.com/", conf)
+        # the firmware's firewall restart wipes our chains: they come back
+        with open(os.path.join(r.sim, "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        st["ipt"]["nat"]["PREROUTING"] = []
+        st["ipt"]["nat"].pop("AWG_DNS", None)
+        st["ipt"]["filter"]["FORWARD"] = []
+        st["ipt"]["filter"].pop("AWG_DNSF", None)
+        with open(os.path.join(r.sim, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        r.run("firewall_restart")
+        self.assertIn("-i br+ -j AWG_DNS", r.state()["ipt"]["nat"]["PREROUTING"])
+        self.assertIn("-i br+ -j AWG_DNSF", r.state()["ipt"]["filter"]["FORWARD"])
+        # a tunnel start and stop leaves the interception in place
+        r.run("start", extra=REGEN)
+        r.run("stop", extra=REGEN)
+        self.assertIn("-i br+ -j AWG_DNS", r.state()["ipt"]["nat"]["PREROUTING"])
+        # encrypted DNS off: interception gone (no tunnel)
+        r.set_settings(dict(DOH, awg_doh="0"))
+        self.save(r, "t2")
+        st = r.state()
+        self.assertNotIn("AWG_DNS", st["ipt"]["nat"])
+        self.assertNotIn("AWG_DNSF", st["ipt"]["filter"])
+        self.assertNotIn("-i br+ -j AWG_DNS", st["ipt"]["nat"]["PREROUTING"])
+
+    def test_vpn_scope_does_not_intercept_without_the_tunnel(self):
+        r = self.doh_router(DOH_VPN)
+        self.save(r)
+        self.assertEqual(r.status()["doh_state"], "active_vpn", r.log())
+        self.assertNotIn("AWG_DNS", r.state()["ipt"]["nat"])
+
     def test_postconf_edits_only_while_active(self):
         r = self.router()
         conf = os.path.join(r.t, "dnsmasq.conf")
@@ -816,8 +1021,10 @@ class TestDoH(Base):
         r.write("tmp/amneziawg/doh.active", "")
         r.write("tmp/amneziawg/doh.servers", "server=127.0.0.1#5153\n")
         r.run("dnsmasq_postconf", fwd(conf))
-        self.assertEqual(r.read(conf), "server=/x.lan/10.0.0.1\naddress=/a/1.2.3.4\nno-resolv\nservers-file=%s\n"
-                         % (r.p["RUN_DIR"] + "/doh.servers"))
+        out = r.read(conf)
+        self.assertTrue(out.startswith("server=/x.lan/10.0.0.1\naddress=/a/1.2.3.4\nno-resolv\nservers-file=%s\n"
+                                       % (r.p["RUN_DIR"] + "/doh.servers")), out)
+        self.assertIn("address=/use-application-dns.net/", out)
 
 
 if __name__ == "__main__":

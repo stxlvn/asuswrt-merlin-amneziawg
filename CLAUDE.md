@@ -145,6 +145,22 @@ userspace operation unconditionally.
   /tmp/resolv.dnsmasq, which dnsmasq then never reads. Switch only after `ntp_ready=1`; health check (cron
   `awg_doh`, 2 min) = RFC 8484 GET with `curl --resolve` from the bootstrap servers (never through dnsmasq), two
   misses = fallback to plain DNS. States in `$RUN_DIR/doh.state` -> status `doh_state`.
+- Encrypted DNS scope: `awg_doh_all=1` = the postconf swap above (state `active`); otherwise (`active_vpn`,
+  flag `$RUN_DIR/doh.vpn`) dnsmasq_build adds `server=/<VPN domains>/127.0.0.1#5153[,5154]` and fw_apply runs a
+  second dnsmasq (`vpn_dns_start`, port 5355, servers-file = the proxies, conf-file = our include) for "VPN (all)"
+  devices, whose port-53 traffic AWG_DNS redirects to 5355 (only once it started; INPUT accept in AWG_LDNS).
+  DoT (`awg_dns_proto=dot`): own stubby (firmware `/usr/sbin/stubby` or Entware) from `$RUN_DIR/stubby.yml` on
+  127.0.0.1:5153, stopped by its recorded pid (never `killall stubby`: that is also the firmware's DoT);
+  reachability = `openssl s_client` to IP:853 under `run_timeout`.
+- Link verdict (status `link`): `down` = no handshake within `hs_limit` (RekeyAfterTime hi + 60 s), `nodata` =
+  handshakes but data does not pass (`data_probe`: `curl --interface awg0 $DATA_PROBE_URL`, only when AllowedIPs
+  covers the internet; at start (manual start rolls back), in the watchdog, plus rx growth > 4 KiB/min in
+  status_refresh), `up` otherwise. `config_protocol` = the AmneziaWG version the config needs (no negotiation).
+- DNS interception is its own subsystem (`dns_intercept_apply`, chains nat AWG_DNS, filter AWG_DNSF (hooked first
+  in FORWARD) and AWG_LDNS, ip6 AWG_DNS6), not in FW_CHAINS: on while `$RUN_DIR/dns_enforce`=1 (tunnel up with a
+  VPN policy, written by fw_apply) or while `doh.active` (whole-network encrypted DNS, tunnel or not); re-applied by
+  tunnel_down, DoH (de)activation and firewall_restart. Guard lines `address=/<DoH names, use-application-dns.net,
+  mask.icloud.com>/` (NXDOMAIN) come from our include (tunnel) and from dnsmasq.postconf (whole network).
 - Status: `/www/user/awg_status.htm`, JSON from one awk program with proper escaping, written atomically.
 - Log: `/tmp/amneziawg/amneziawg.log` (+ syslog tag `amneziawg`); daemon stderr in `/tmp/amneziawg/daemon.log`
   (`LOG_LEVEL=error`, so a Go runtime crash is no longer lost to /dev/null).

@@ -57,9 +57,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner's default Python (3.14) has no greenlet wheel for the pinned Playwright.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - name: Playwright (pinned)
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
+          python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q playwright==1.48.0
           "$RUNNER_TEMP/venv/bin/python" -m playwright install --with-deps chromium
       - name: browser checks

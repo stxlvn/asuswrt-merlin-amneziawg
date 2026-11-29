@@ -191,6 +191,26 @@ devices (and the domain routing), but its upstreams become local `https-dns-prox
   not through dnsmasq itself). Two misses in a row: back to plain DNS for now; DoH comes back when they answer again.
 - Devices that DNS Director or a router VPN client points at other DNS servers bypass dnsmasq and therefore DoH.
 
+### Encrypted DNS scope and DoT
+
+Protocol: **DoH** (through `https-dns-proxy`) or **DoT** (an own stubby on 127.0.0.1:5153, the firmware's or
+Entware's; a server is `IP#name` or a name). Without "apply to the network outside the VPN" only the VPN part is
+encrypted: domains of the VPN lists get the local proxy as their server, and "VPN (all)" devices a separate dnsmasq
+on port 5355 on top of the proxies (their DNS queries are redirected there while the tunnel runs).
+
+### DNS interception
+
+While the tunnel runs (and always with encrypted DNS for the whole network), every device's plain DNS is redirected
+to the router, DoT/DoQ and DNS over IPv6 are refused,
+and the router answers NXDOMAIN for well-known DoH servers, Firefox's canary and iCloud Private Relay, so devices need
+no DNS settings. The exception is a browser with "Secure DNS" manually set to an obscure server.
+
+### Link check
+
+"Connected" means a fresh handshake and data really passing (an HTTP request at the start and every 5 minutes, the
+rx counter every minute). "Handshake OK, no traffic" usually means S3/S4 or H3/H4 differ from the server or the
+server runs another AmneziaWG version; the version the config is written for is shown in the status.
+
 ### IPv6
 
 The tunnel is IPv4-only. So that IPv6 does not bypass it, when IPv6 is enabled on the router the router refuses IPv6

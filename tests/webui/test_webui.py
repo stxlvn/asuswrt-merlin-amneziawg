@@ -129,10 +129,11 @@ def main():
             assert seen and all(c == [[None, None]] for c in seen), "stock popup calls: %r" % seen[-1:]
             checks += 1
 
-            # 4. After the reload: DoH working, op done, still connected.
-            wait_until(lambda: page.locator("#doh_state").inner_text().startswith("Работает"), 30, "DoH working")
+            # 4. After the reload: DoH working for the VPN part (the default scope), op done,
+            #    still connected.
+            wait_until(lambda: page.locator("#doh_state").inner_text().startswith("Работает для VPN"), 30, "DoH working")
             s = srv.status()
-            assert (s["op"]["name"], s["op"]["state"], s["doh_state"]) == ("save", "done", "active"), s["op"]
+            assert (s["op"]["name"], s["op"]["state"], s["doh_state"]) == ("save", "done", "active_vpn"), s
             wait_until(lambda: "Подключено" in badge(), 30, "Подключено after save")
             checks += 1
             browser.close()

@@ -51,17 +51,32 @@ class Locked:
         os.unlink(LOCK)
 
 
+# On Windows a file that another process has open cannot be replaced (and a
+# reader may catch it mid-replace): the background DoH proxy stubs poll the
+# state, so both sides retry briefly instead of failing the command.
 def load():
-    if os.path.exists(STATE):
-        with open(STATE, encoding="utf-8") as f:
-            return json.load(f)
-    return fresh_state()
+    for _ in range(300):
+        if not os.path.exists(STATE):
+            return fresh_state()
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                return json.load(f)
+        except (PermissionError, ValueError):
+            time.sleep(0.01)
+    with open(STATE, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def save(st):
-    tmp = STATE + ".tmp"
+    tmp = "%s.%d.tmp" % (STATE, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=1)
+    for _ in range(300):
+        try:
+            os.replace(tmp, STATE)
+            return
+        except PermissionError:
+            time.sleep(0.01)
     os.replace(tmp, STATE)
 
 
@@ -349,6 +364,8 @@ def awg(st, args):
         hs = max(hs, st.get("hs_nudged", 0))
         if what == "latest-handshakes":
             out("%s\t%d\n" % (pub, hs))
+        elif what == "transfer":
+            out("%s\t%s\t%s\n" % (pub, env("RX", "1536"), env("TX", "2097152")))
         elif what == "endpoints":
             out("%s\t%s:%s\n" % (pub, host, port))
         elif what == "dump":
@@ -410,6 +427,50 @@ def dnsmasq_regen():
         save(st)
 
 
+def stubby(args):
+    """stubby -C <conf>: 'listens' on the conf's 127.0.0.1@port until killed, a new
+    generation in doh.wanted, or its pid file is gone."""
+    conf = open(args[args.index("-C") + 1]).read()
+    port = conf.split("127.0.0.1@", 1)[1].split()[0]
+    ups = [l.split(":", 1)[1].strip() for l in conf.splitlines() if "address_data:" in l]
+    names = [l.split(":", 1)[1].strip().strip('"') for l in conf.splitlines() if "tls_auth_name:" in l]
+    run = os.environ["RUN_DIR"]
+    wanted, pidf = os.path.join(run, "doh.wanted"), os.path.join(run, "stubby.pid")
+    with Locked():
+        st = load()
+        kills = st.get("doh_kills", 0)
+        st.setdefault("doh", {})[port] = {"stubby": list(zip(ups, names))}
+        save(st)
+    gen = open(wanted).read() if os.path.exists(wanted) else None
+    for _ in range(600):
+        time.sleep(0.1)
+        if not os.path.exists(wanted) or open(wanted).read() != gen or (
+                _ > 20 and not os.path.exists(pidf)) or load().get("doh_kills", 0) != kills:
+            break
+    with Locked():
+        st = load()
+        st.get("doh", {}).pop(port, None)
+        save(st)
+    return 0
+
+
+def dnsmasq(args):
+    """A second dnsmasq (-C conf): daemonizes at once, like the real one."""
+    if env("DNSMASQ_FAIL") == "1":
+        sys.stderr.write("dnsmasq: failed to create listening socket for port 5355: Address in use\n")
+        return 2
+    conf = open(args[args.index("-C") + 1]).read()
+    for line in conf.splitlines():
+        if line.startswith("pid-file="):
+            with open(line[len("pid-file="):], "w") as f:
+                f.write("99999\n")
+    with Locked():
+        st = load()
+        st["dnsmasq2"] = conf
+        save(st)
+    return 0
+
+
 def opkg(args):
     if args[:1] == ["install"] and args[1:2] == ["https-dns-proxy"]:
         if env("OPKG_FAIL") == "1":
@@ -454,6 +515,15 @@ def main():
         return 0
     if name == "opkg":
         return opkg(args)
+    if name == "stubby":
+        return stubby(args)
+    if name == "dnsmasq":
+        return dnsmasq(args)
+    if name == "openssl":
+        # openssl s_client -connect ip:853 -servername name: TLS handshake with a DoT server
+        target = args[args.index("-connect") + 1] if "-connect" in args else ""
+        fail = env("DOT_FAIL") == "1" or any(h in target for h in env("DOT_FAIL_HOSTS").split() if h)
+        return 1 if fail else 0
     if name == "lsmod":
         return 0
     if name == "mknod":
@@ -526,6 +596,13 @@ def main():
     if name == "curl":
         outfile = args[args.index("-o") + 1] if "-o" in args else None
         url = [x for x in args if x.startswith("http")][-1]
+        if "--interface" in args and env("DATA_FAIL") == "1":
+            # handshakes work, data through the tunnel is dropped (wrong S3/S4, H3/H4)
+            if outfile and outfile != "/dev/null":
+                open(outfile, "w").close()
+            if "-w" in args:
+                out("000")
+            return 0 if "-w" in args else 7
         if "dns=" in url:   # RFC 8484 probe of a DoH resolver
             fail = env("DOH_FAIL") == "1" or any(h in url for h in env("DOH_FAIL_HOSTS").split() if h)
             out("000" if fail else "200")

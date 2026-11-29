@@ -52,6 +52,9 @@ WANTED_FLAG="$RUN_DIR/wanted"
 COUNTS_FILE="$RUN_DIR/counts"
 PRERESOLVE_LIST="$RUN_DIR/preresolve.txt"
 RP_SAVE="$RUN_DIR/rp_filter_all"
+DATA_FILE="$RUN_DIR/data"          # "<epoch> ok|fail": last verdict on data through the tunnel
+RX_LAST="$RUN_DIR/rx_last"         # rx bytes at the last status refresh
+: "${DATA_PROBE_URL:=http://1.1.1.1/cdn-cgi/trace}"   # any HTTP answer = data flows both ways
 NO_AUTOSTART_FLAG="$SYS_ROOT/tmp/.awg_no_autostart"
 
 RT_TABLE=300
@@ -67,6 +70,15 @@ SET_DNS="awg_dns"     # IPv4 answers dnsmasq got for GeoSite/custom domains
 SET_DNS6="awg_dns6"   # IPv6 answers for the same domains (IPv6 leak guard)
 
 DOH_IPS="8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
+# Names of public DoH/DoT resolvers. While devices are redirected to the
+# router's DNS they get NXDOMAIN for these, so browsers and phones fall back to
+# the system DNS (which the router intercepts). The addon's own proxies find
+# their servers through the bootstrap DNS, never through dnsmasq.
+DOH_NAMES="dns.google dns.google.com cloudflare-dns.com one.one.one.one 1dot1dot1dot1.cloudflare-dns.com
+dns.quad9.net dns9.quad9.net dns10.quad9.net dns11.quad9.net doh.opendns.com doh.familyshield.opendns.com
+dns.adguard-dns.com dns.adguard.com unfiltered.adguard-dns.com family.adguard-dns.com dns.nextdns.io
+doh.cleanbrowsing.org dns.mullvad.net doh.mullvad.net dns.controld.com freedns.controld.com doh.dns.sb
+dns.alidns.com doh.pub dns.twnic.tw common.dot.dns.yandex.net dns.comss.one"
 
 # DNS over HTTPS for the whole network (see the DoH section)
 DOH_BIN="https-dns-proxy"
@@ -78,6 +90,17 @@ DOH_STATE="$RUN_DIR/doh.state"         # off|install|time|starting|active|fallba
 DOH_FAILS="$RUN_DIR/doh.fails"
 DOH_CFG="$RUN_DIR/doh.cfg"             # settings the running proxies were started with
 DOH_ENTWARE_INIT="$OPT_DIR/etc/init.d/S09https-dns-proxy"
+DOH_VPN="$RUN_DIR/doh.vpn"             # encrypted DNS usable for the VPN part only (scope "VPN")
+DOH_PROTO_FILE="$RUN_DIR/doh.proto"    # doh|dot the running proxies speak
+STUBBY_CONF="$RUN_DIR/stubby.yml"
+STUBBY_PID="$RUN_DIR/stubby.pid"
+DOT_DEFAULT="1.1.1.1#cloudflare-dns.com"
+# Second dnsmasq for "VPN (all)" devices while encrypted DNS is for the VPN
+# only: dnsmasq cannot pick an upstream per client.
+VPN_DNS_PORT=5355
+VPN_DNS_CONF="$RUN_DIR/dnsmasq_vpn.conf"
+VPN_DNS_PID="$RUN_DIR/dnsmasq_vpn.pid"
+DNS_ENFORCE="$RUN_DIR/dns_enforce"     # 1 while the tunnel's routing needs every LAN DNS query
 DOH_URL_DEFAULT="https://cloudflare-dns.com/dns-query"
 DOH_BOOTSTRAP_DEFAULT="1.1.1.1,8.8.8.8,9.9.9.9"
 # RFC 8484 section 4.1.1 example query (www.example.com A), for reachability checks
@@ -756,34 +779,60 @@ geo_set_rebuild(){
 # domains with a single awk pass (older versions forked 4-5 processes per
 # domain, minutes for ru_inside on a router CPU). Also writes the list of
 # domains to pre-resolve. Sets DOMAIN_COUNT.
-dnsmasq_build(){ # dnsmasq_build <out>
+dnsmasq_build(){ # dnsmasq_build <out> <domains 1|0> <dns guard 1|0>
     _files=""
-    for _s in $(selected_services awg_geosite_services); do
-        _f=$(geosite_file "$_s")
-        if [ -s "$_f" ]; then
-            _files="$_files $_f"
-        else
-            log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"
-        fi
-    done
-    csv_words "$(setting awg_geo_custom_domains)" | tr ' ' '\n' > "$RUN_DIR/custom_domains"
+    : > "$RUN_DIR/custom_domains"
+    if [ "$2" = 1 ]; then
+        for _s in $(selected_services awg_geosite_services); do
+            _f=$(geosite_file "$_s")
+            if [ -s "$_f" ]; then
+                _files="$_files $_f"
+            else
+                log_msg "WARNING: GeoSite list '$_s' is not downloaded yet"
+            fi
+        done
+        csv_words "$(setting awg_geo_custom_domains)" | tr ' ' '\n' > "$RUN_DIR/custom_domains"
+    fi
     _sets=$SET_DNS
     [ "$SET6_OK" = 1 ] && _sets="$SET_DNS,$SET_DNS6"
+    # Encrypted DNS for the VPN part: these domains are asked through the
+    # local DoH/DoT proxies, so the ISP neither sees them nor can answer
+    # with a block-page address (which would then be routed into the tunnel).
+    _srv=""
+    [ -f "$DOH_VPN" ] && _srv=$(sed -n 's/^server=//p' "$DOH_SERVERS" 2>/dev/null | tr '\n' ' ')
     # shellcheck disable=SC2086
     DOMAIN_COUNT=$(filter_domains "$RUN_DIR/custom_domains" $_files | awk \
-        -v sets="$_sets" -v out="$1" -v pre="$PRERESOLVE_LIST" -v premax="$PRERESOLVE_MAX" '
-        BEGIN { print "# AmneziaWG domain routing, generated" > out; line = ""; k = 0 }
+        -v sets="$_sets" -v out="$1" -v pre="$PRERESOLVE_LIST" -v premax="$PRERESOLVE_MAX" -v srv="$_srv" '
+        function flush(   i) {
+            print "ipset=" line "/" sets > out
+            for (i = 1; i <= ns; i++) print "server=" line "/" s[i] > out
+            line = ""; k = 0
+        }
+        BEGIN { print "# AmneziaWG domain routing, generated" > out; line = ""; k = 0; ns = split(srv, s, " ") }
         !seen[$0]++ {
             n++
             if (n <= premax) print $0 > pre
             line = line "/" $0; k++
-            if (k == 20) { print "ipset=" line "/" sets > out; line = ""; k = 0 }
+            if (k == 20) flush()
         }
         END {
-            if (k) print "ipset=" line "/" sets > out
+            if (k) flush()
             if (!n) printf "" > pre
             print n + 0
         }')
+    [ "$3" = 1 ] && dns_guard_lines >> "$1"
+    return 0
+}
+
+# Devices must not get around the router's DNS (it fills the domain ipsets):
+# Firefox's DoH canary, iCloud Private Relay, public DoH/DoT resolver names.
+dns_guard_lines(){
+    echo "# DNS bypass guard"
+    echo "address=/use-application-dns.net/"
+    echo "address=/mask.icloud.com/mask-h2.icloud.com/"
+    # shellcheck disable=SC2086
+    printf '%s\n' $DOH_NAMES | awk '{ line = line "/" $0; if (++k == 10) { print "address=" line "/"; line = ""; k = 0 } }
+        END { if (k) print "address=" line "/" }'
 }
 
 dnsmasq_include_has(){ grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; }
@@ -845,14 +894,13 @@ dnsmasq_restart_idle(){
 # Apply the domain rules with the least disruption: a full dnsmasq restart
 # only when its config changed; a SIGHUP (cache flush, no downtime) when the
 # config is the same but the ipset is new and needs refilling; else nothing.
-dnsmasq_sync(){ # dnsmasq_sync 1|0
+dnsmasq_sync(){ # dnsmasq_sync <domain rules 1|0> <dns guard 1|0>
     _changed=0
-    if [ "$1" = 1 ] && [ "$SET_OK" = 1 ]; then
-        dnsmasq_build "$DNSMASQ_AWG_CONF.new"
-    else
-        DOMAIN_COUNT=0
-    fi
-    if [ "${DOMAIN_COUNT:-0}" -gt 0 ]; then
+    _dsd=0
+    [ "$1" = 1 ] && [ "$SET_OK" = 1 ] && _dsd=1
+    DOMAIN_COUNT=0
+    [ "$_dsd" = 1 ] || [ "$2" = 1 ] && dnsmasq_build "$DNSMASQ_AWG_CONF.new" "$_dsd" "$2"
+    if [ "${DOMAIN_COUNT:-0}" -gt 0 ] || [ "$2" = 1 ]; then
         if [ "$(file_hash "$DNSMASQ_AWG_CONF")" != "$(file_hash "$DNSMASQ_AWG_CONF.new")" ]; then
             mv -f "$DNSMASQ_AWG_CONF.new" "$DNSMASQ_AWG_CONF"
             _changed=1
@@ -915,9 +963,47 @@ doh_bootstrap(){
     echo "${_dbs:-$DOH_BOOTSTRAP_DEFAULT}"
 }
 
-doh_cfg(){ printf '%s|%s|%s' "$(setting awg_doh)" "$(doh_urls | tr '\n' ' ')" "$(doh_bootstrap)"; }
+sdns_proto(){ [ "$(setting awg_dns_proto)" = dot ] && echo dot || echo doh; }
+sdns_name(){ [ "$(sdns_proto)" = dot ] && echo DoT || echo DoH; }
+doh_all(){ [ "$(setting awg_doh_all)" = 1 ]; }   # scope: the whole network, not only the VPN part
+
+# DoT servers: "IP#TLS-name" or a name (looked up through the bootstrap DNS).
+is_dot_server(){ printf '%s' "$1" | grep -qE '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+#[A-Za-z0-9.-]+|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)$'; }
+dot_servers(){
+    for _ds in "$(setting awg_dot_server)" "$(setting awg_dot_server2)"; do
+        _ds=$(printf '%s' "$_ds" | tr -d ' \r')
+        is_dot_server "$_ds" && echo "$_ds"
+    done | awk '!seen[$0]++ { n++; print } END { if (!n) print "'"$DOT_DEFAULT"'" }'
+}
+
+# The servers in use, for logs and the status page.
+sdns_list(){ if [ "$(sdns_proto)" = dot ]; then dot_servers; else doh_urls; fi | tr '\n' ' '; }
+
+doh_cfg(){
+    printf '%s|%s|%s|%s|%s' "$(setting awg_doh)" "$(sdns_proto)" "$(sdns_list)" "$(doh_bootstrap)" \
+        "$(doh_all && echo all || echo vpn)"
+}
+
+# The firmware's own stubby (it runs the stock DoT) or Entware's.
+stubby_bin(){
+    if [ -x "$SYS_ROOT/usr/sbin/stubby" ]; then echo "$SYS_ROOT/usr/sbin/stubby"
+    elif have stubby; then echo stubby
+    fi
+}
 
 doh_install(){
+    if [ "$(sdns_proto)" = dot ]; then
+        [ -n "$(stubby_bin)" ] && return 0
+        have opkg || { log_msg "ERROR: DoT needs stubby (not in this firmware) or Entware"; return 1; }
+        doh_state_set install
+        status_write
+        log_msg "DoT: installing stubby from Entware..."
+        opkg install stubby > "$RUN_DIR/opkg.log" 2>&1 ||
+            { opkg update >> "$RUN_DIR/opkg.log" 2>&1; opkg install stubby >> "$RUN_DIR/opkg.log" 2>&1; }
+        [ -n "$(stubby_bin)" ] && return 0
+        log_msg "ERROR: DoT: cannot install stubby: $(tail -n 2 "$RUN_DIR/opkg.log" 2>/dev/null | tr '\n' ' ')"
+        return 1
+    fi
     have "$DOH_BIN" && return 0
     have opkg || { log_msg "ERROR: DoH needs Entware (opkg not found)"; return 1; }
     doh_state_set install
@@ -955,22 +1041,103 @@ doh_loop(){ # doh_loop <generation> <port> <url> <bootstrap>
     done
 }
 
+# Respawn loop for our stubby. Its pid is ours (recorded here): `killall
+# stubby` would also take down the firmware's own DoT instance.
+dot_loop(){ # dot_loop <generation> <stubby>
+    while :; do
+        _dg=""
+        read -r _dg 2>/dev/null < "$DOH_WANTED"
+        [ "$_dg" = "$1" ] || break
+        "$2" -C "$STUBBY_CONF" >/dev/null 2>&1 &
+        echo $! > "$STUBBY_PID"
+        wait $!
+        sleep 3
+    done
+}
+
 doh_proxy_stop(){
-    rm -f "$DOH_WANTED" "$DOH_CFG"
-    killall "$DOH_BIN" 2>/dev/null
+    _dpp=$(cat "$DOH_PROTO_FILE" 2>/dev/null)
+    rm -f "$DOH_WANTED" "$DOH_CFG" "$DOH_PROTO_FILE"
+    if [ -f "$STUBBY_PID" ]; then
+        kill "$(cat "$STUBBY_PID")" 2>/dev/null
+        rm -f "$STUBBY_PID"
+    fi
+    [ "$_dpp" = dot ] || killall "$DOH_BIN" 2>/dev/null
     return 0
+}
+
+# CA bundle for stubby: the firmware's, else Entware's.
+ca_file(){
+    for _cf in "$SYS_ROOT/etc/ssl/certs/ca-certificates.crt" "$OPT_DIR/etc/ssl/certs/ca-certificates.crt"; do
+        [ -s "$_cf" ] && { echo "$_cf"; return 0; }
+    done
+    echo /etc/ssl/certs/ca-certificates.crt
+}
+
+# "IP#name" -> "IP name"; "name" -> one line per bootstrap-resolved address.
+dot_targets(){ # dot_targets <server>
+    case "$1" in
+        *#*) echo "${1%%#*} ${1#*#}" ;;
+        *)
+            for _db in $(csv_words "$(doh_bootstrap)"); do
+                _dip=$(resolve_via "$1" "$_db")
+                [ -n "$_dip" ] && { echo "$_dip $1"; return 0; }
+            done
+            log_msg "WARNING: DoT: cannot resolve $1 through the bootstrap DNS" ;;
+    esac
+}
+
+# stubby.yml like the firmware writes for its own DoT (rc/services.c,
+# start_stubby), but on our port, TLS only and authentication required.
+stubby_conf_write(){
+    {
+        echo "# AmneziaWG DoT, generated"
+        echo "resolution_type: GETDNS_RESOLUTION_STUB"
+        echo "dns_transport_list:"
+        echo "  - GETDNS_TRANSPORT_TLS"
+        echo "tls_authentication: GETDNS_AUTHENTICATION_REQUIRED"
+        echo "tls_query_padding_blocksize: 128"
+        echo "tls_ca_file: \"$(ca_file)\""
+        echo "appdata_dir: \"$RUN_DIR/stubby\""
+        echo "edns_client_subnet_private: 1"
+        echo "round_robin_upstreams: 0"
+        echo "idle_timeout: 9000"
+        echo "tls_connection_retries: 2"
+        echo "tls_backoff_time: 300"
+        echo "timeout: 3000"
+        echo "listen_addresses:"
+        echo "  - 127.0.0.1@$1"
+        echo "upstream_recursive_servers:"
+        for _dsv in $(dot_servers); do
+            dot_targets "$_dsv"
+        done | awk '!seen[$0]++ { printf "  - address_data: %s\n    tls_auth_name: \"%s\"\n", $1, $2; n++ }
+            END { exit !n }'
+    } > "$STUBBY_CONF.new" || { rm -f "$STUBBY_CONF.new"; return 1; }
+    mkdir -p "$RUN_DIR/stubby"
+    mv -f "$STUBBY_CONF.new" "$STUBBY_CONF"
 }
 
 # Start one proxy per resolver URL and write the matching servers file.
 doh_proxy_start(){
     doh_proxy_stop
-    doh_entware_service_off
     mypid
     _dgen="$MYPID.$(date +%s)"
-    echo "$_dgen" > "$DOH_WANTED"
-    _dbs=$(doh_bootstrap)
     # shellcheck disable=SC2086
     set -- $DOH_PORTS
+    if [ "$(sdns_proto)" = dot ]; then
+        # one stubby, primary and secondary as its upstreams (it fails over)
+        stubby_conf_write "$1" || { log_msg "ERROR: DoT: no usable server"; return 1; }
+        echo "$_dgen" > "$DOH_WANTED"
+        echo dot > "$DOH_PROTO_FILE"
+        ( dot_loop "$_dgen" "$(stubby_bin)" ) </dev/null >/dev/null 2>&1 &
+        echo "server=127.0.0.1#$1" > "$DOH_SERVERS"
+        doh_cfg > "$DOH_CFG"
+        return 0
+    fi
+    doh_entware_service_off
+    echo "$_dgen" > "$DOH_WANTED"
+    echo doh > "$DOH_PROTO_FILE"
+    _dbs=$(doh_bootstrap)
     : > "$DOH_SERVERS.new"
     _dn=0
     for _du in $(doh_urls); do
@@ -1031,7 +1198,43 @@ doh_url_ok(){ # doh_url_ok <url>
     [ "$_dcode" = 200 ]
 }
 
+# run_timeout <seconds> <cmd...>: the command's status, 124 when it had to be
+# killed (busybox builds differ in whether they have `timeout`).
+run_timeout(){
+    _rts=$1
+    shift
+    "$@" </dev/null >/dev/null 2>&1 &
+    _rtp=$!
+    _rti=0
+    while kill -0 "$_rtp" 2>/dev/null; do
+        if [ "$_rti" -ge "$_rts" ]; then
+            kill "$_rtp" 2>/dev/null
+            wait "$_rtp" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        _rti=$((_rti + 1))
+    done
+    wait "$_rtp"
+}
+
+# A TLS handshake with the DoT server on 853 (address from the server spec or
+# the bootstrap DNS, never from dnsmasq). Without openssl only the local
+# stubby can be checked.
+dot_server_ok(){ # dot_server_ok <server>
+    have openssl || return 0
+    _dt=$(dot_targets "$1" | head -n 1)
+    [ -n "$_dt" ] || return 1
+    run_timeout 8 openssl s_client -connect "${_dt%% *}:853" -servername "${_dt#* }"
+}
+
 doh_reachable(){
+    if [ "$(sdns_proto)" = dot ]; then
+        for _dsv in $(dot_servers); do
+            dot_server_ok "$_dsv" && return 0
+        done
+        return 1
+    fi
     for _du in $(doh_urls); do
         doh_url_ok "$_du" && return 0
     done
@@ -1040,47 +1243,87 @@ doh_reachable(){
 
 doh_conf_applied(){ grep -qF "servers-file=$DOH_SERVERS" "$DNSMASQ_ACTIVE_CONF" 2>/dev/null; }
 
+doh_in_use(){ [ -f "$DOH_ACTIVE" ] || [ -f "$DOH_VPN" ]; }
+doh_active_state(){ [ -f "$DOH_ACTIVE" ] && echo active || echo active_vpn; }
+
+# Back to the plain DNS servers, both scopes. Lock must be held.
 doh_deactivate(){
-    [ -f "$DOH_ACTIVE" ] || return 0
-    rm -f "$DOH_ACTIVE"
-    dnsmasq_restart_idle
-    log_msg "DoH: dnsmasq is back on the normal DNS servers"
+    if [ -f "$DOH_ACTIVE" ]; then
+        rm -f "$DOH_ACTIVE"
+        dnsmasq_restart_idle
+        dns_intercept_apply
+        log_msg "$(sdns_name): dnsmasq is back on the normal DNS servers"
+    fi
+    if [ -f "$DOH_VPN" ]; then
+        rm -f "$DOH_VPN"
+        iface_exists && fw_apply   # drops the per-domain servers and the VPN dnsmasq
+        log_msg "$(sdns_name): the VPN part is back on the normal DNS servers"
+    fi
+    return 0
 }
 
-# Switch dnsmasq to the proxies and check that names really resolve.
+# Scope "whole network": switch dnsmasq to the proxies, check names resolve.
 doh_activate(){
     touch "$DOH_ACTIVE"
     dnsmasq_restart_idle
     if ! doh_conf_applied; then
-        log_msg "ERROR: DoH: dnsmasq did not take the DoH servers (Administration > System > 'Enable JFFS custom scripts and configs'?), staying on the normal DNS"
+        log_msg "ERROR: $(sdns_name): dnsmasq did not take the encrypted DNS servers (Administration > System > 'Enable JFFS custom scripts and configs'?), staying on the normal DNS"
         doh_deactivate
         doh_state_set error
         return 1
     fi
     # dnsmasq was just restarted: its cache is empty, this goes upstream.
     if ! wait_for 10 nslookup example.com 127.0.0.1 >/dev/null 2>&1; then
-        log_msg "WARNING: DoH: no answers through the DoH resolvers, back to the normal DNS for now (retry every 2 min)"
+        log_msg "WARNING: $(sdns_name): no answers through the encrypted DNS servers, back to the normal DNS for now (retry every 2 min)"
         doh_deactivate
         doh_state_set fallback
         return 1
     fi
+    # the whole network covers the VPN part too
+    if [ -f "$DOH_VPN" ]; then
+        rm -f "$DOH_VPN"
+        iface_exists && fw_apply
+    fi
+    dns_intercept_apply
     echo 0 > "$DOH_FAILS"
     doh_state_set active
-    log_msg "DoH active: $(doh_urls | tr '\n' ' ')"
+    log_msg "$(sdns_name) active for the whole network: $(sdns_list)"
 }
 
-# Proxies are running: switch dnsmasq over if the resolvers answer.
+# Scope "VPN": domains of the VPN lists get the proxies as their servers and
+# "VPN (all)" devices their own dnsmasq on top of them; everything else keeps
+# the normal DNS. Applied by fw_apply while the tunnel runs.
+doh_activate_vpn(){
+    if [ -f "$DOH_ACTIVE" ]; then
+        rm -f "$DOH_ACTIVE"
+        dnsmasq_restart_idle
+        dns_intercept_apply
+    fi
+    _dav=0
+    [ -f "$DOH_VPN" ] && _dav=1
+    touch "$DOH_VPN"
+    iface_exists && fw_apply
+    echo 0 > "$DOH_FAILS"
+    doh_state_set active_vpn
+    [ "$_dav" = 1 ] || log_msg "$(sdns_name) active for the VPN: $(sdns_list)"
+}
+
+# Proxies are running: switch over if the servers answer.
 doh_switch(){
     if ! doh_reachable; then
-        log_msg "WARNING: DoH: resolvers unreachable ($(doh_urls | tr '\n' ' ')), keeping the normal DNS (retry every 2 min)"
+        log_msg "WARNING: $(sdns_name): servers unreachable ($(sdns_list)), keeping the normal DNS (retry every 2 min)"
         doh_deactivate
         doh_state_set fallback
         return 1
     fi
     if ! wait_for 5 doh_listening; then
-        log_msg "WARNING: DoH: $DOH_BIN is not listening yet (retry every 2 min)"
+        log_msg "WARNING: $(sdns_name): the local proxy is not listening yet (retry every 2 min)"
         doh_state_set starting
         return 1
+    fi
+    if ! doh_all; then
+        doh_activate_vpn
+        return 0
     fi
     if [ -f "$DOH_ACTIVE" ] && doh_conf_applied; then
         killall -HUP dnsmasq 2>/dev/null   # re-read the servers file
@@ -1094,28 +1337,28 @@ doh_switch(){
 # Bring DoH to what the settings ask for. Lock must be held.
 doh_apply(){
     if ! doh_enabled; then
-        [ -f "$DOH_WANTED" ] || [ -f "$DOH_ACTIVE" ] || { doh_state_set off; return 0; }
+        [ -f "$DOH_WANTED" ] || doh_in_use || { doh_state_set off; return 0; }
         doh_deactivate
         doh_proxy_stop
         cru d awg_doh 2>/dev/null
         rm -f "$DOH_SERVERS" "$DOH_FAILS"
         doh_state_set off
-        log_msg "DoH: off"
+        log_msg "Encrypted DNS: off"
         return 0
     fi
     cru a awg_doh "*/2 * * * * $SELF doh_check"
     doh_install || { doh_state_set error; return 1; }
-    doh_urls_check
-    [ "$(nvram_get_safe dnspriv_enable)" = 1 ] &&
-        log_msg "WARNING: DoH: the firmware's DNS-over-TLS is on too; it is not used while DoH is on (WAN > DNS Privacy Protocol: None)"
+    [ "$(sdns_proto)" = doh ] && doh_urls_check
+    doh_all && [ "$(nvram_get_safe dnspriv_enable)" = 1 ] &&
+        log_msg "WARNING: $(sdns_name): the firmware's DNS-over-TLS is on too; it is not used while this covers the whole network (WAN > DNS Privacy Protocol: None)"
     if ! doh_proxy_start; then
-        log_msg "ERROR: DoH: no valid resolver URL"
+        log_msg "ERROR: $(sdns_name): no usable server"
         doh_state_set error
         return 1
     fi
     # TLS needs a correct clock, and until the first NTP sync it is not.
     if [ "$(nvram_get_safe ntp_ready)" != 1 ]; then
-        log_msg "DoH: waiting for the router clock to sync (NTP) before switching DNS"
+        log_msg "$(sdns_name): waiting for the router clock to sync (NTP) before switching DNS"
         doh_deactivate
         doh_state_set time
         return 0
@@ -1146,34 +1389,34 @@ do_doh_check(){
     for _df in "$RUN_DIR"/doh.*.log; do
         [ -f "$_df" ] && [ "$(wc -c < "$_df")" -gt 65536 ] && tail -n 50 "$_df" > "$_df.tmp" && mv -f "$_df.tmp" "$_df"
     done
-    if ! have "$DOH_BIN"; then
+    if { [ "$(sdns_proto)" = dot ] && [ -z "$(stubby_bin)" ]; } || { [ "$(sdns_proto)" = doh ] && ! have "$DOH_BIN"; }; then
         # Removed behind our back: no opkg runs from cron, Apply reinstalls.
         [ "$(cat "$DOH_STATE" 2>/dev/null)" = error ] ||
-            log_msg "ERROR: DoH: $DOH_BIN is missing, normal DNS in use (press Apply to reinstall it)"
+            log_msg "ERROR: $(sdns_name): the local proxy is missing, normal DNS in use (press Apply to reinstall it)"
         doh_deactivate
         doh_state_set error
         lock_release
         status_write
         return 0
     elif [ ! -f "$DOH_WANTED" ] || ! doh_listening; then
-        log_msg "DoH: $DOH_BIN is not running, restarting it"
+        log_msg "$(sdns_name): the local proxy is not running, restarting it"
         doh_proxy_start
     fi
     if [ "$(nvram_get_safe ntp_ready)" != 1 ]; then
         doh_state_set time
-    elif [ -f "$DOH_ACTIVE" ]; then
-        if ! doh_conf_applied; then
-            log_msg "WARNING: DoH: dnsmasq lost the DoH servers (another dnsmasq.postconf?), restarting dnsmasq"
+    elif doh_in_use; then
+        if [ -f "$DOH_ACTIVE" ] && ! doh_conf_applied; then
+            log_msg "WARNING: $(sdns_name): dnsmasq lost the encrypted DNS servers (another dnsmasq.postconf?), restarting dnsmasq"
             dnsmasq_restart_idle
         fi
         if doh_reachable; then
             echo 0 > "$DOH_FAILS"
-            doh_state_set active
+            doh_state_set "$(doh_active_state)"
         else
             _dfails=$(( $(cat "$DOH_FAILS" 2>/dev/null || echo 0) + 1 ))
             echo "$_dfails" > "$DOH_FAILS"
             if [ "$_dfails" -ge 2 ]; then
-                log_msg "WARNING: DoH: resolvers unreachable twice in a row, back to the normal DNS for now"
+                log_msg "WARNING: $(sdns_name): servers unreachable twice in a row, back to the normal DNS for now"
                 doh_deactivate
                 doh_state_set fallback
             fi
@@ -1198,6 +1441,7 @@ do_dnsmasq_postconf(){ # do_dnsmasq_postconf <dnsmasq.conf>
         /^no-resolv$/ { nr = 1 }
         { print }
         END { if (!nr) print "no-resolv"; if (!done) print "servers-file=" sf }' "$1" > "$1.awg" &&
+        dns_guard_lines >> "$1.awg" &&
         cat "$1.awg" > "$1"
     rm -f "$1.awg"
     return 0
@@ -1247,12 +1491,11 @@ fw_hooks(){ # add|del
     hook "$1" ipt  mangle PREROUTING  A AWG     -i br+
     hook "$1" ipt  mangle FORWARD     A AWG_MSS
     hook "$1" ipt  nat    POSTROUTING I AWG_NAT -o "$IFACE"
-    hook "$1" ipt  nat    PREROUTING  I AWG_DNS -i br+
     [ "$1" = del ] || [ "$IPV6_ON" = 1 ] && hook "$1" ip6t filter FORWARD I AWG6 -i br+
     return 0
 }
 
-FW_CHAINS="filter:AWG_IN filter:AWG_FWD mangle:AWG mangle:AWG_GEO mangle:AWG_MSS nat:AWG_NAT nat:AWG_DNS"
+FW_CHAINS="filter:AWG_IN filter:AWG_FWD mangle:AWG mangle:AWG_GEO mangle:AWG_MSS nat:AWG_NAT"
 
 # Remove rules left behind by <= 1.6.0 (rules were added straight to the
 # built-in chains, and ip rules by source address).
@@ -1359,6 +1602,139 @@ match_args(){ # match_args <kind> <value>
     if [ "$1" = mac ]; then echo "-m mac --mac-source $2"; else echo "-s $2"; fi
 }
 
+dnsmasq_bin(){ if [ -x "$SYS_ROOT/usr/sbin/dnsmasq" ]; then echo "$SYS_ROOT/usr/sbin/dnsmasq"; else echo dnsmasq; fi; }
+
+vpn_dns_stop(){
+    [ -f "$VPN_DNS_PID" ] || return 0
+    kill "$(cat "$VPN_DNS_PID")" 2>/dev/null
+    rm -f "$VPN_DNS_PID"
+}
+
+# Second dnsmasq for "VPN (all)" devices (scope "VPN"): upstream = the
+# encrypted DNS proxies, same domain rules (ipset=) as the main one; LAN
+# names and reverse lookups are asked from the main dnsmasq.
+vpn_dns_start(){
+    vpn_dns_stop
+    _vld=$(nvram_get_safe lan_domain)
+    {
+        echo "# AmneziaWG: DNS for \"VPN (all)\" devices on the encrypted DNS, generated"
+        echo "port=$VPN_DNS_PORT"
+        echo "interface=br*"
+        echo "bind-dynamic"
+        echo "no-resolv"
+        echo "servers-file=$DOH_SERVERS"
+        echo "cache-size=1500"
+        echo "no-negcache"
+        echo "edns-packet-max=1232"
+        echo "pid-file=$VPN_DNS_PID"
+        echo "user=nobody"
+        echo "server=//127.0.0.1"
+        [ -n "$_vld" ] && echo "server=/$_vld/127.0.0.1"
+        echo "server=/in-addr.arpa/127.0.0.1"
+        [ -s "$DNSMASQ_AWG_CONF" ] && echo "conf-file=$DNSMASQ_AWG_CONF"
+    } > "$VPN_DNS_CONF"
+    if ! _vde=$("$(dnsmasq_bin)" -C "$VPN_DNS_CONF" 2>&1); then
+        log_msg "ERROR: DNS for VPN (all) devices: dnsmasq did not start: $_vde"
+        return 1
+    fi
+}
+
+# Every LAN DNS query goes to the router, so the domain rules see it (also
+# from devices with their own DNS server set). With the VPN dnsmasq running,
+# "VPN (all)" devices go to that one.
+dns_redirects(){ # dns_redirects <vpn dnsmasq 0|1> <default policy> <device rules>
+    if [ "$1" = 1 ]; then
+        while read -r _pol _kind _val _name; do
+            [ -n "$_pol" ] || continue
+            _port=53
+            [ "$_pol" = vpn_all ] && _port=$VPN_DNS_PORT
+            _m=$(match_args "$_kind" "$_val")
+            for _pr in udp tcp; do
+                # shellcheck disable=SC2086
+                ipt -t nat -A AWG_DNS $_m -p "$_pr" --dport 53 -j REDIRECT --to-ports "$_port"
+            done
+        done <<EOF
+$3
+EOF
+        ipt -A AWG_LDNS -p udp --dport "$VPN_DNS_PORT" -j ACCEPT
+        ipt -A AWG_LDNS -p tcp --dport "$VPN_DNS_PORT" -j ACCEPT
+    fi
+    _port=53
+    [ "$1" = 1 ] && [ "$2" = vpn_all ] && _port=$VPN_DNS_PORT
+    ipt -t nat -A AWG_DNS -p udp --dport 53 -j REDIRECT --to-ports "$_port"
+    ipt -t nat -A AWG_DNS -p tcp --dport 53 -j REDIRECT --to-ports "$_port"
+}
+
+# =============================================================
+# DNS interception (independent of the tunnel)
+# Every LAN device's DNS goes to the router while the tunnel's routing needs
+# it (some VPN policy: the domain ipsets are filled from dnsmasq's answers)
+# and while encrypted DNS covers the whole network, tunnel running or not.
+# =============================================================
+
+dns_intercept_wanted(){
+    [ -f "$DOH_ACTIVE" ] && return 0
+    [ "$(cat "$DNS_ENFORCE" 2>/dev/null)" = 1 ] && iface_exists
+}
+
+dns_intercept_off(){
+    hook del ipt nat PREROUTING I AWG_DNS -i br+
+    hook del ipt filter FORWARD I AWG_DNSF -i br+
+    hook del ipt filter INPUT I AWG_LDNS -i br+
+    hook del ip6t filter FORWARD I AWG_DNS6 -i br+
+    for _dc in nat:AWG_DNS filter:AWG_DNSF filter:AWG_LDNS; do
+        ipt -t "${_dc%%:*}" -F "${_dc#*:}" 2>/dev/null
+        ipt -t "${_dc%%:*}" -X "${_dc#*:}" 2>/dev/null
+    done
+    ip6t -F AWG_DNS6 2>/dev/null
+    ip6t -X AWG_DNS6 2>/dev/null
+    return 0
+}
+
+# Lock should be held.
+dns_intercept_apply(){
+    ipt_init
+    if ! dns_intercept_wanted; then
+        dns_intercept_off
+        return 0
+    fi
+    chain_reset ipt nat AWG_DNS
+    chain_reset ipt filter AWG_DNSF
+    chain_reset ipt filter AWG_LDNS
+    # DoT and DoQ refused, DoH to the best-known resolvers too (their names
+    # get NXDOMAIN from dnsmasq): clients fall back to plain DNS.
+    ipt -A AWG_DNSF -p tcp --dport 853 -j REJECT
+    ipt -A AWG_DNSF -p udp --dport 853 -j REJECT
+    for _d in $DOH_IPS; do
+        ipt -A AWG_DNSF -d "$_d" -p tcp --dport 443 -j REJECT
+        ipt -A AWG_DNSF -d "$_d" -p udp --dport 443 -j REJECT
+    done
+    _div=0 _did="" _dir=""
+    if [ -f "$VPN_DNS_PID" ] && iface_exists; then
+        _div=1
+        _did=$(setting awg_default_policy)
+        _dir=$(clients_rules)
+    fi
+    dns_redirects "$_div" "$_did" "$_dir"
+    hook add ipt nat PREROUTING I AWG_DNS -i br+
+    hook add ipt filter INPUT I AWG_LDNS -i br+
+    # first in FORWARD: the rejects must come before the tunnel's "-o awg0 -j ACCEPT"
+    hook del ipt filter FORWARD I AWG_DNSF -i br+
+    hook add ipt filter FORWARD I AWG_DNSF -i br+
+    # DNS can only be redirected over IPv4: DNS, DoT and DoQ to servers outside
+    # are refused over IPv6, devices then ask over IPv4 and get redirected.
+    _div6=$(nvram_get_safe ipv6_service)
+    if [ "$IP6T" = 1 ] && [ -n "$_div6" ] && [ "$_div6" != disabled ] && chain_reset ip6t filter AWG_DNS6; then
+        for _p6 in "udp 53" "tcp 53" "tcp 853" "udp 853"; do
+            # shellcheck disable=SC2086
+            ip6t -A AWG_DNS6 -p ${_p6% *} --dport ${_p6#* } -j REJECT --reject-with icmp6-adm-prohibited
+        done
+        hook del ip6t filter FORWARD I AWG_DNS6 -i br+
+        hook add ip6t filter FORWARD I AWG_DNS6 -i br+
+    fi
+    return 0
+}
+
 # Build all chains from the current settings. Lock must be held.
 fw_apply(){
     ipt_init
@@ -1398,15 +1774,6 @@ fw_apply(){
     ipt -A AWG_IN -m state --state RELATED,ESTABLISHED -j ACCEPT
     ipt -A AWG_IN -j DROP
     ipt -A AWG_FWD -o "$IFACE" -p udp --dport 443 -j REJECT
-    if [ "$_enforce_dns" = 1 ]; then
-        ipt -A AWG_FWD -i br+ -p tcp --dport 853 -j REJECT
-        for _d in $DOH_IPS; do
-            ipt -A AWG_FWD -i br+ -d "$_d" -p tcp --dport 443 -j REJECT
-            ipt -A AWG_FWD -i br+ -d "$_d" -p udp --dport 443 -j REJECT
-        done
-        ipt -t nat -A AWG_DNS -p udp --dport 53 -j REDIRECT --to-ports 53
-        ipt -t nat -A AWG_DNS -p tcp --dport 53 -j REDIRECT --to-ports 53
-    fi
     ipt -A AWG_FWD -i "$IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
     ipt -A AWG_FWD -i "$IFACE" -j DROP
     ipt -A AWG_FWD -o "$IFACE" -j ACCEPT
@@ -1481,7 +1848,17 @@ EOF
     fw_hooks add
     rules_add
 
-    dnsmasq_sync "$_need_geo"
+    dnsmasq_sync "$_need_geo" "$_enforce_dns"
+
+    # Encrypted DNS for the VPN part: "VPN (all)" devices get their own dnsmasq
+    # on top of the proxies. Redirects only once it really runs.
+    if [ -f "$DOH_VPN" ] && { [ "$_default" = vpn_all ] || printf '%s\n' "$_rules" | grep -q '^vpn_all '; }; then
+        vpn_dns_start || vpn_dns_stop
+    else
+        vpn_dns_stop
+    fi
+    echo "$_enforce_dns" > "$DNS_ENFORCE"
+    dns_intercept_apply
 
     cru d awg_geo_update 2>/dev/null
     if [ "$(setting awg_geo_autoupdate)" = 1 ]; then
@@ -1656,6 +2033,7 @@ tunnel_up(){
     fw_apply
     flush_conntrack
     touch "$WANTED_FLAG"
+    rm -f "$DATA_FILE" "$RX_LAST"
     cru a awg_watchdog "*/5 * * * * $SELF watchdog"
     # The page only reads the status file: keep it current while the tunnel
     # runs (2.0.0-2.0.1 rewrote it on operations only, so a working tunnel
@@ -1668,9 +2046,12 @@ tunnel_up(){
 # tunnel_down: lock must be held. Leaves the "wanted" flag alone.
 tunnel_down(){
     ipt_init
+    vpn_dns_stop
     _had_dns=0
     dnsmasq_include_has && _had_dns=1
     fw_teardown
+    rm -f "$DNS_ENFORCE"
+    dns_intercept_apply
     ip route flush table "$RT_TABLE" 2>/dev/null
     rp_filter_restore
     daemon_stop
@@ -1725,6 +2106,73 @@ tunnel_alive(){
     _age=$(handshake_age) && [ "$_age" -le 30 ]
 }
 
+# AmneziaWG version the config is written for. The protocol has no version
+# negotiation and a server cannot be asked for its version: a server that
+# expects other obfuscation just drops what it cannot parse. So this is the
+# version the server must run. "" = plain WireGuard (no obfuscation).
+config_protocol(){
+    settings_load
+    if [ -n "$(setting awg_random_trailers)$(setting awg_disable_cookies)" ]; then
+        echo 3.1
+    elif [ -n "$(setting awg_header_protection_key)$(setting awg_content_padding)$(setting awg_rekey_after)$(setting awg_rekey_timeout)$(setting awg_reject_after)$(setting awg_keepalive_timeout)$(setting awg_max_handshake_attempts)" ]; then
+        echo 3.0
+    elif [ -n "$(setting awg_s3)$(setting awg_s4)" ] ||
+        printf '%s' "$(setting awg_h1)$(setting awg_h2)$(setting awg_h3)$(setting awg_h4)" | grep -q -- -; then
+        echo 2.0
+    elif [ -n "$(setting awg_i1_b64)$(setting awg_i2_b64)$(setting awg_i3_b64)$(setting awg_i4_b64)$(setting awg_i5_b64)$(setting awg_initdata)" ]; then
+        echo 1.5
+    elif [ -n "$(setting awg_jc)$(setting awg_s1)$(setting awg_s2)$(setting awg_h1)" ]; then
+        echo 1.0
+    fi
+}
+
+protocol_name(){ _pn=$(config_protocol); echo "${_pn:+AmneziaWG $_pn}${_pn:-plain WireGuard}"; }
+
+# The probe address is inside AllowedIPs only when the whole internet goes
+# into the tunnel; split configs (e.g. only the provider's subnet) cannot be
+# probed this way.
+allowed_covers_probe(){
+    sed -n 's/^AllowedIPs = //p' "$CONF" 2>/dev/null | tr ',' '\n' | tr -d ' ' |
+        grep -qE '^(0\.0\.0\.0/0|0\.0\.0\.0/1)$'
+}
+
+# Data really flows: an HTTP answer from a host behind the tunnel. A
+# handshake only proves the handshake obfuscation (S1/S2, H1/H2, I1-I5); wrong
+# data obfuscation (S3/S4, H3/H4 -- e.g. an AmneziaWG 2.0 config against a
+# 1.x server) completes handshakes and still drops every data packet.
+# 0 = flows, 1 = does not, 2 = cannot tell here.
+data_probe(){
+    allowed_covers_probe || return 2
+    _dpc=$(curl -s -o /dev/null -w '%{http_code}' --interface "$IFACE" --connect-timeout 4 --max-time 8 \
+        "$DATA_PROBE_URL" 2>/dev/null)
+    [ -n "$_dpc" ] && [ "$_dpc" != 000 ]
+}
+
+data_mark(){ echo "$(date +%s) $1" > "$DATA_FILE"; }
+data_failed(){ [ "$(cut -d' ' -f2 "$DATA_FILE" 2>/dev/null)" = fail ]; }
+
+# A few probes after a fresh handshake. Marks the verdict; returns 1 only
+# when data positively does not flow.
+data_verify(){
+    _dvi=0
+    while [ "$_dvi" -lt 3 ]; do
+        data_probe
+        case $? in
+            0) data_mark ok; return 0 ;;
+            2) rm -f "$DATA_FILE"; return 0 ;;
+        esac
+        _dvi=$((_dvi + 1))
+        [ "$_dvi" -lt 3 ] && sleep 2
+    done
+    data_mark fail
+    return 1
+}
+
+DATA_FAIL_MSG="the server answers handshakes but no data passes through the tunnel: S3/S4 or H3/H4 differ from the server, or the server runs another AmneziaWG version"
+
+# rx bytes of the peer ("" if unknown)
+rx_bytes(){ "$AWG_BIN" show "$IFACE" transfer 2>/dev/null | awk '{ print $2; exit }'; }
+
 tunnel_verify(){ # tunnel_verify <seconds>
     _end=$(($(date +%s) + $1))
     while [ "$(date +%s)" -lt "$_end" ]; do
@@ -1750,11 +2198,19 @@ do_start(){ # do_start [manual|auto]
 
     log_msg "Checking that the tunnel passes traffic..."
     if tunnel_verify "$VERIFY_TIMEOUT"; then
-        log_msg "Tunnel verified: handshake with the server is fresh"
+        if data_verify; then
+            log_msg "Tunnel verified: handshake with the server is fresh$([ -f "$DATA_FILE" ] && echo ', data passes')"
+        elif [ "$_mode" = manual ]; then
+            # Interactive start: roll back so a broken config cannot leave
+            # "VPN (all)" devices without internet.
+            log_msg "ERROR: $DATA_FAIL_MSG (this config is for $(protocol_name)), stopping"
+            do_stop
+            _rc=1
+        else
+            log_msg "WARNING: $DATA_FAIL_MSG (this config is for $(protocol_name))"
+        fi
     elif [ "$_mode" = manual ]; then
-        # Interactive start: roll back so a broken config cannot leave
-        # "VPN (all)" devices without internet.
-        log_msg "ERROR: no handshake with the server in $VERIFY_TIMEOUT s, stopping (check endpoint, keys and obfuscation values)"
+        log_msg "ERROR: no handshake with the server in $VERIFY_TIMEOUT s, stopping (check endpoint and keys; this config is for $(protocol_name), the server must run the same version with the same Jc/Jmin/Jmax/S1-S4/H1-H4/I1-I5)"
         do_stop
         _rc=1
     else
@@ -1841,7 +2297,22 @@ do_watchdog(){
     elif ! tunnel_alive; then
         _why="no handshake with the server for over 3 minutes"
     fi
-    [ -n "$_why" ] || return 0
+    if [ -z "$_why" ]; then
+        # Handshakes are fine; check that data gets through too, unless the
+        # rx counter already showed real traffic in the last few minutes.
+        _dm=$(cut -d' ' -f1 "$DATA_FILE" 2>/dev/null)
+        if data_failed || [ -z "$_dm" ] || [ $(($(date +%s) - _dm)) -gt 360 ]; then
+            data_probe
+            case $? in
+                0) data_failed && log_msg "Data passes through the tunnel again"
+                   data_mark ok ;;
+                1) data_failed || log_msg "WARNING: $DATA_FAIL_MSG (this config is for $(protocol_name))"
+                   data_mark fail ;;
+            esac
+            status_write
+        fi
+        return 0
+    fi
     log_msg "WATCHDOG: $_why, restarting"
     _tail=$(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')
     [ -n "$_tail" ] && log_msg "WATCHDOG: last daemon output: $_tail"
@@ -1862,6 +2333,19 @@ do_status_refresh(){
         if [ "$_age" -gt "$(hs_limit)" ]; then
             _t=$(probe_target)
             [ -n "$_t" ] && ping -c 1 -W 1 -I "$IFACE" "$_t" >/dev/null 2>&1
+        fi
+        # Passive data check: more came back than handshakes and keepalives
+        # (well under 4 KiB a minute). Packets the data obfuscation cannot
+        # parse are dropped before they are counted.
+        _rx=$(rx_bytes)
+        if [ -n "$_rx" ]; then
+            _rx0=$(cat "$RX_LAST" 2>/dev/null)
+            echo "$_rx" > "$RX_LAST"
+            case "$_rx0$_rx" in *[!0-9]*) _rx0="" ;; esac   # never feed junk to $(( ))
+            if [ -n "$_rx0" ] && [ "$_rx" -gt $((_rx0 + 4096)) ]; then
+                data_failed && log_msg "Data passes through the tunnel again"
+                data_mark ok
+            fi
         fi
     fi
     status_write
@@ -1909,9 +2393,16 @@ do_update_geo(){
 }
 
 do_firewall_restart(){
-    iface_exists || return 0
-    log_msg "Firewall restarted by the firmware, re-applying rules"
-    reapply_if_running
+    if iface_exists; then
+        log_msg "Firewall restarted by the firmware, re-applying rules"
+        reapply_if_running
+        return
+    fi
+    [ -f "$DOH_ACTIVE" ] || return 0
+    lock_acquire || return 0
+    log_msg "Firewall restarted by the firmware, re-applying DNS interception"
+    dns_intercept_apply
+    lock_release
 }
 
 do_wan_event(){ # do_wan_event <unit> <event>
@@ -1973,7 +2464,10 @@ status_write(){
         # browser's clock with a handshake time from a file nobody refreshed.
         _link=down
         if _hs_age=$(handshake_age); then
-            [ "$_hs_age" -le "$(hs_limit)" ] && _link=up
+            if [ "$_hs_age" -le "$(hs_limit)" ]; then
+                _link=up
+                data_failed && _link=nodata
+            fi
         else
             _hs_age=-1
         fi
@@ -1990,6 +2484,7 @@ status_write(){
     {
         printf 'r\trunning\t%s\n' "$_running"
         printf 's\tlink\t%s\n' "$_link"
+        printf 's\tawg_protocol\t%s\n' "$(config_protocol)"
         printf 'r\thandshake_age\t%s\n' "$_hs_age"
         printf 'r\tupdated\t%s\n' "$_now"
         printf 's\tversion\t%s\n' "$AWG_VERSION"
@@ -2005,7 +2500,8 @@ status_write(){
         printf 'r\tautostart\t%s\n' "$([ "$(setting awg_autostart)" = 0 ] && echo false || echo true)"
         printf 'r\twanted\t%s\n' "$([ -f "$WANTED_FLAG" ] && echo true || echo false)"
         printf 's\tdoh_state\t%s\n' "$(cat "$DOH_STATE" 2>/dev/null || echo off)"
-        printf 's\tdoh_urls\t%s\n' "$([ -s "$DOH_CFG" ] && cut -d'|' -f2 "$DOH_CFG")"
+        printf 's\tdoh_urls\t%s\n' "$([ -s "$DOH_CFG" ] && cut -d'|' -f3 "$DOH_CFG")"
+        printf 's\tdoh_proto\t%s\n' "$(cat "$DOH_PROTO_FILE" 2>/dev/null)"
         printf 'r\tdot_enabled\t%s\n' "$([ "$(nvram_get_safe dnspriv_enable)" = 1 ] && echo true || echo false)"
         [ -f "$OP_FILE" ] && printf 'o\t%s\n' "$(cat "$OP_FILE")"
         [ -n "$_dump" ] && printf '%s\n' "$_dump" | sed 's/^/d\t/'
@@ -2171,10 +2667,10 @@ do_uninstall(){ # do_uninstall [purge]
     do_stop
     # DNS back to the firmware's servers while the postconf hook still exists
     # (it is a no-op without the active flag). The package stays installed.
-    if [ -f "$DOH_WANTED" ] || [ -f "$DOH_ACTIVE" ]; then
+    if [ -f "$DOH_WANTED" ] || doh_in_use; then
         doh_deactivate
         doh_proxy_stop
-        log_msg "DoH stopped; $DOH_BIN stays installed (opkg remove $DOH_BIN to remove it)"
+        log_msg "Encrypted DNS stopped; https-dns-proxy / stubby stay installed"
     fi
     cru d awg_doh 2>/dev/null
     hooks_remove

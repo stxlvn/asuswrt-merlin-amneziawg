@@ -40,7 +40,7 @@ function makeEnv(settings) {
         location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, dotPresetChanged, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -180,6 +180,42 @@ function makeEnv(settings) {
     api.updateDohStatus({doh_state: 'fallback', dot_enabled: false});
     assert.match(el('doh_state').textContent, /обычный DNS/);
     assert.strictEqual(el('doh_dot_warn').style.display, 'none');
+}
+
+// --- DoT: protocol choice, servers, save
+{
+    const key = Buffer.alloc(32, 7).toString('base64');
+    let {api, ctx, el} = makeEnv({});
+    api.loadSettings();
+    assert.strictEqual(el('awg_dns_proto').value, 'doh');
+    assert.strictEqual(el('awg_dot_server').value, '1.1.1.1#cloudflare-dns.com');
+    assert.strictEqual(el('awg_dot_server2').value, '8.8.8.8#dns.google');
+    assert.strictEqual(el('dot_preset1').value, '1.1.1.1#cloudflare-dns.com');
+    el('awg_privatekey').value = key; el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    el('awg_doh').checked = true;
+    el('awg_doh_all').checked = true;
+    el('awg_dns_proto').value = 'dot';
+    el('awg_dot_server').value = 'https://dns.google/dns-query';      // a DoH URL is not a DoT server
+    api.saveSettings();
+    assert.match(ctx.alerts.pop(), /DoT-сервер/);
+    el('awg_dot_server').value = 'dns.example.net';
+    el('dot_preset2').value = 'none';
+    api.dotPresetChanged(2);
+    api.saveSettings();
+    assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
+    const saved = JSON.parse(el('amng_custom').value);
+    assert.strictEqual(saved.awg_dns_proto, 'dot');
+    assert.strictEqual(saved.awg_doh_all, '1');
+    assert.strictEqual(saved.awg_dot_server, 'dns.example.net');
+    assert.strictEqual(saved.awg_dot_server2, 'none');
+    ({api, el} = makeEnv(saved));
+    api.loadSettings();
+    assert.strictEqual(el('awg_dns_proto').value, 'dot');
+    assert.strictEqual(el('dot_preset1').value, 'custom');
+    assert.strictEqual(el('awg_dot_server2').value, '');
+    assert.strictEqual(el('dot_preset2').value, 'none');
+    assert.strictEqual(el('awg_doh_all').checked, true);
 }
 
 // --- status badge: decided by the router (link), never by the browser clock
