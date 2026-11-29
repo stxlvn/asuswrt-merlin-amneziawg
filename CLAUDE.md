@@ -134,7 +134,11 @@ userspace operation unconditionally.
 - Log: `/tmp/amneziawg/amneziawg.log` (+ syslog tag `amneziawg`); daemon stderr in `/tmp/amneziawg/daemon.log`
   (`LOG_LEVEL=error`, so a Go runtime crash is no longer lost to /dev/null).
 
-**`addon/amneziawg_page.asp`** -- web UI (ROG-styled ASP). One `runOp()` drives every action; field lists are
+**`addon/amneziawg_page.asp`** -- web UI (ROG-styled ASP). One `runOp()` drives every action and Merlin's own
+loading popup (`popup.js` `showLoading()` without seconds = no countdown, closed by `hideLoading()` or the reload
+when the op ends). `window.showLoading` is replaced by a no-op because `start_apply.htm` (loaded into
+`hidden_frame` by every submit) calls `parent.showLoading(action_wait, "waiting")` after a settings save, which
+counts down and then sits on "Done" until a reload; there is no own modal any more. Field lists are
 the `CONFIG_FIELDS` / `CONF_IFACE_KEYS` / `CONF_PEER_KEYS` constants; `parseConfig()` imports 2.0/3.0/3.1 + MTU.
 
 **`install.sh`** -- curl | sh installer/updater/uninstaller. Picks the asset for the router's opkg arch, verifies

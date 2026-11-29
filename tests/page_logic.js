@@ -17,21 +17,30 @@ function makeEnv(settings) {
     el('awg_autostart').checked = true;
     const alerts = [];
     const ctx = {
-        alerts, els,
+        alerts, els, intervals: [], status: null, shown: 0, hidden: 0, reloads: 0,
         document: {
             getElementById: el,
             querySelectorAll: () => [],
             form: {action_script: {value: ''}, submit() { ctx.submitted = ctx.document.form.action_script.value; }},
         },
-        alert: (m) => alerts.push(m), confirm: () => true, setInterval: () => 1, clearInterval() {},
-        setTimeout() {}, XMLHttpRequest: function () { this.open = () => {}; this.send = () => {}; },
+        // popup.js: showLoading is a property of window, hideLoading a global
+        window: {showLoading() { ctx.shown++; }},
+        hideLoading() { ctx.hidden++; },
+        alert: (m) => alerts.push(m), confirm: () => true,
+        setInterval: (f) => ctx.intervals.push(f), clearInterval(id) { ctx.intervals[id - 1] = null; },
+        setTimeout() {},
+        // answers every status request with ctx.status
+        XMLHttpRequest: function () {
+            this.open = () => {};
+            this.send = () => { this.status = 200; this.responseText = JSON.stringify(ctx.status); this.onload(); };
+        },
         btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
         atob: (s) => Buffer.from(s, 'base64').toString('binary'),
         unescape, escape, encodeURIComponent, decodeURIComponent, JSON, Date, Math, parseInt, String,
-        location: {reload() {}},
+        location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -84,6 +93,48 @@ function makeEnv(settings) {
     assert.strictEqual(saved.awg_peer_allowedips, '0.0.0.0/0,::/0');
     assert.strictEqual(saved.awg_autostart, '0');
     assert.match(ctx.submitted, /^start_awgsaveconf_[a-z0-9]+$/);
+}
+
+// --- progress: the stock popup, driven by runOp, closed by the operation's own end
+{
+    const key = Buffer.alloc(32, 7).toString('base64');
+    const {api, ctx, el} = makeEnv({});
+    el('awg_privatekey').value = key;
+    el('awg_peer_pubkey').value = key;
+    el('awg_peer_endpoint').value = 'vpn.example.com:51820';
+    api.saveSettings();
+    assert.strictEqual(ctx.shown, 1);
+    ctx.window.showLoading(15, 'waiting');      // what start_apply.htm calls after the save
+    assert.strictEqual(ctx.shown, 1);           // ...is dropped: no 15 s countdown stuck on "Done"
+    assert.strictEqual(el('proceeding_main_txt').textContent, 'Сохранение настроек');
+    const tok = ctx.submitted.replace('start_awgsaveconf_', '');
+    const poll = ctx.intervals[ctx.intervals.length - 1];
+    // a status file still holding the previous operation: keep waiting, no foreign log line
+    ctx.status = {op: {id: 'old', state: 'done'}, log: 'Nov 28 20:50:31 Tunnel up'};
+    poll();
+    assert.strictEqual(ctx.reloads, 0);
+    assert.doesNotMatch(el('proceeding_txt').innerHTML, /Tunnel up/);
+    ctx.status = {op: {id: tok, state: 'running'}, log: 'Nov 28 20:50:31 old\nNov 28 20:51:02 Waiting for handshake <1>'};
+    poll();
+    assert.match(el('proceeding_txt').innerHTML, /Waiting for handshake &lt;1&gt;/);
+    ctx.status = {op: {id: tok, state: 'done'}, log: ''};
+    poll();
+    assert.strictEqual(ctx.reloads, 1);         // success: reload at once, popup stays until then
+    poll();                                     // a late answer after the end changes nothing
+    assert.strictEqual(ctx.reloads, 1);
+    assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
+}
+// --- progress: a failed start closes the popup and says so, no reload
+{
+    const {api, ctx} = makeEnv({});
+    api.awgAction('awgstart');
+    const tok = ctx.submitted.replace('start_awgstart_', '');
+    ctx.status = {op: {id: tok, state: 'error'}, log: 'Nov 28 20:51:02 ERROR: no handshake'};
+    ctx.intervals[0]();
+    assert.strictEqual(ctx.hidden, 1);
+    assert.strictEqual(ctx.reloads, 0);
+    assert.match(ctx.alerts[0], /ошибкой/);
+    assert.strictEqual(api.lastLogLine('Nov  2 01:02:03 a\nNov 28 20:51:02 ERROR: x\n'), 'ERROR: x');
 }
 
 // --- load: legacy blob fills I fields; new keys win over it

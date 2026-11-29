@@ -104,52 +104,6 @@
 .awg-chip-remove { cursor:pointer; color:#e77; font-weight:bold; line-height:1; }
 .awg-chip-remove:hover { color:#f00; }
 .awg-taglist-error { color:#f66; font-size:11px; margin-top:4px; }
-
-.awg-modal-overlay {
-    display: none;
-    position: fixed;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background: rgba(0,0,0,0.65);
-    z-index: 10000;
-    align-items: center;
-    justify-content: center;
-}
-.awg-modal-box {
-    background: #2f3a3e;
-    border: 1px solid #55666b;
-    border-radius: 6px;
-    padding: 24px 28px;
-    width: 380px;
-    max-width: 90%;
-    text-align: center;
-    box-shadow: 0 4px 24px rgba(0,0,0,0.5);
-}
-.awg-modal-spinner {
-    width: 36px; height: 36px;
-    margin: 0 auto 14px;
-    border: 4px solid #55666b;
-    border-top-color: #93E7FF;
-    border-radius: 50%;
-    animation: awg-spin 0.9s linear infinite;
-}
-@keyframes awg-spin { to { transform: rotate(360deg); } }
-.awg-modal-title { font-size: 15px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; color: #fff; }
-.awg-modal-msg { font-size: 12px; color: #ccc; margin-bottom: 10px; }
-.awg-modal-log {
-    display: none;
-    font-family: "Courier New", "Lucida Console", monospace;
-    font-size: 10px;
-    color: #93E7FF;
-    background: #1e2528;
-    border: 1px solid #444;
-    border-radius: 3px;
-    padding: 6px 8px;
-    max-height: 100px;
-    overflow-y: auto;
-    text-align: left;
-    white-space: pre-wrap;
-    word-wrap: break-word;
-}
 </style>
 <script>
 var custom_settings = <% get_custom_settings(); %>;
@@ -224,26 +178,31 @@ function cmpVersion(a, b){
     return 0;
 }
 
-// ---- progress dialog ----
-function showProgressDialog(title, msg){
-    document.getElementById('awgProgressTitle').textContent = title;
-    document.getElementById('awgProgressMsg').textContent = msg || '';
-    var log = document.getElementById('awgProgressLog');
-    log.style.display = 'none';
-    log.textContent = '';
-    document.getElementById('awgProgressModal').style.display = 'flex';
+// ---- progress: Merlin's own loading popup (popup.js) ----
+// Every form submit loads start_apply.htm into hidden_frame, and after a
+// settings save it calls parent.showLoading(action_wait, "waiting"): a 15 s
+// countdown that then sits on "Done" until something reloads the page, however
+// long the operation really takes. runOp knows when the operation ends, so it
+// opens the popup itself (no countdown) and those calls are dropped.
+var stockShowLoading = window.showLoading;
+window.showLoading = function(){};
+
+function setLoadingText(title, msg, detail){
+    var main = document.getElementById('proceeding_main_txt');
+    var sub = document.getElementById('proceeding_txt');
+    if(main) main.textContent = title;
+    if(sub) sub.innerHTML =
+        '<div style="font-size:12px; font-weight:normal; margin-top:6px;">' + escHtml(msg || '') + '</div>' +
+        (detail ? '<div style="font-size:11px; font-weight:normal; color:#FFFFCC; margin-top:4px; word-wrap:break-word;">' + escHtml(detail) + '</div>' : '');
 }
-function updateProgressDialog(msg, logText){
-    if(msg) document.getElementById('awgProgressMsg').textContent = msg;
-    if(logText){
-        var log = document.getElementById('awgProgressLog');
-        log.textContent = logText;
-        log.style.display = 'block';
-        log.scrollTop = log.scrollHeight;
+// last log line without the "Nov 28 20:50:31 " prefix
+function lastLogLine(log){
+    var lines = String(log || '').split('\n');
+    for(var i = lines.length - 1; i >= 0; i--){
+        var l = lines[i].replace(/^[A-Z][a-z]{2} +\d+ [\d:]+ /, '').trim();
+        if(l) return l.length > 120 ? l.slice(0, 117) + '...' : l;
     }
-}
-function hideProgressDialog(){
-    document.getElementById('awgProgressModal').style.display = 'none';
+    return '';
 }
 
 function fetchStatus(cb){
@@ -262,29 +221,43 @@ function fetchStatus(cb){
 // Run a backend operation and wait for ITS completion: the service event
 // carries a token, the backend echoes it in status.op. Earlier versions
 // matched log text instead and stopped on lines left from the last run.
-function runOp(action, title, msg, maxSeconds, done){
+// reload: true = reload the page when the operation succeeded, 'always' = also
+// after a failure (the popup stays up until the page is gone).
+function runOp(action, title, msg, maxSeconds, reload){
     var token = (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)).replace(/[^a-z0-9]/g, '');
     if(statusTimer){ clearInterval(statusTimer); statusTimer = null; }
     setButtonsDisabled(true);
-    showProgressDialog(title, msg);
+    if(stockShowLoading) stockShowLoading();
+    setLoadingText(title, msg, '');
     document.form.action_script.value = 'start_' + action + '_' + token;
     document.form.submit();
-    var started = Date.now();
+    var started = Date.now(), ended = false;
     var poll = setInterval(function(){
         fetchStatus(function(s){
-            if(s && s.log) updateProgressDialog(null, s.log);
-            var finished = s && s.op && s.op.id === token && s.op.state !== 'running';
-            var timedOut = Date.now() - started > maxSeconds * 1000;
-            if(!finished && !timedOut) return;
+            if(ended) return;   // a slow answer that arrived after the end
+            var mine = s && s.op && s.op.id === token;
+            var finished = mine && s.op.state !== 'running';
+            var secs = Math.round((Date.now() - started) / 1000);
+            var timedOut = secs > maxSeconds;
+            if(!finished && !timedOut){
+                setLoadingText(title, msg + ' ' + secs + ' с', mine ? lastLogLine(s.log) : '');
+                return;
+            }
+            ended = true;
             clearInterval(poll);
-            hideProgressDialog();
+            var ok = finished && s.op.state === 'done';
+            if(ok && reload){
+                setLoadingText('Готово', 'Обновляем страницу...', '');
+                location.reload();
+                return;
+            }
+            hideLoading();
             setButtonsDisabled(false);
             if(s) updateStatusUI(s);
             if(!statusTimer) statusTimer = setInterval(refreshStatus, 5000);
-            var ok = finished && s.op.state === 'done';
             if(timedOut && !finished) alert('Операция всё ещё выполняется на роутере. Обновите страницу чуть позже и проверьте журнал.');
             else if(!ok) alert('Операция завершилась с ошибкой. Подробности в журнале ниже.');
-            if(done) done(ok, s);
+            if(reload === 'always') location.reload();
         });
     }, 1500);
 }
@@ -334,8 +307,7 @@ function showUpdateButton(latest){
 
 function doUpdate(){
     if(!confirm('Обновить AmneziaWG?\nТуннель будет перезапущен, если он был запущен.')) return;
-    runOp('awgdoupdate', 'Обновление AmneziaWG', 'Скачиваем и устанавливаем новую версию...', 300,
-        function(ok){ if(ok) location.reload(); });
+    runOp('awgdoupdate', 'Обновление AmneziaWG', 'Скачиваем и устанавливаем новую версию...', 300, true);
 }
 
 function loadSettings(){
@@ -416,8 +388,7 @@ function saveSettings(){
 
     if(!confirm('Сохранить настройки?\nЕсли туннель запущен и изменились ключи, адрес или параметры обфускации, он будет перезапущен.')) return;
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
-    runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 120,
-        function(ok){ if(ok) location.reload(); });
+    runOp('awgsaveconf', 'Сохранение настроек', 'Сохраняем и применяем настройки...', 120, true);
 }
 
 // === Маршрутизация: по устройствам с индивидуальными политиками ===
@@ -507,8 +478,7 @@ function updateGeoLists(){
         ? 'Скачать выбранные списки GeoIP и доменов?'
         : 'Перекачать выбранные списки GeoIP и доменов?';
     if(!confirm(msg + '\nСохраните настройки перед этим, если меняли выбор сервисов.')) return;
-    runOp('awgupdategeo', 'Обновление гео-списков', 'Скачиваем выбранные списки GeoIP/GeoSite...', 300,
-        function(){ location.reload(); });
+    runOp('awgupdategeo', 'Обновление гео-списков', 'Скачиваем выбранные списки GeoIP/GeoSite...', 300, 'always');
 }
 
 function fetchDhcpClients(){
@@ -1308,15 +1278,6 @@ function initTagList(fieldId, opts){
 </form>
 
 <div id="footer"></div>
-
-<div id="awgProgressModal" class="awg-modal-overlay">
-    <div class="awg-modal-box">
-        <div class="awg-modal-spinner"></div>
-        <div class="awg-modal-title" id="awgProgressTitle">Выполняется...</div>
-        <div class="awg-modal-msg" id="awgProgressMsg"></div>
-        <div class="awg-modal-log" id="awgProgressLog"></div>
-    </div>
-</div>
 
 </body>
 </html>
