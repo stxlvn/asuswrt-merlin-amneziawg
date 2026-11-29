@@ -520,6 +520,21 @@ def main():
     with open(CALLS, "a", encoding="utf-8") as f:
         f.write(name + " " + " ".join(args) + "\n")
 
+    if name == "sleep" and env("SERVICE_DELAY"):
+        regen = False
+        with Locked():
+            st = load()
+            n = st.get("regen_after_sleeps")
+            if n is not None:
+                if n <= 1:
+                    del st["regen_after_sleeps"]
+                    regen = True
+                else:
+                    st["regen_after_sleeps"] = n - 1
+                save(st)
+        if regen:
+            dnsmasq_regen()   # takes the lock itself
+        return 0
     if name in ("logger", "sleep", "modprobe", "rmmod", "conntrack"):
         return 0
     if name == "nslookup":
@@ -574,17 +589,16 @@ def main():
         if args == ["restart_dnsmasq"] and env("DNSMASQ_REGEN") == "1":
             if env("SERVICE_DELAY"):
                 # The firmware's `service` only queues the event for rc and
-                # returns: dnsmasq.conf is rewritten a little later.
-                import subprocess
-                subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "__regen_later",
-                                  env("SERVICE_DELAY")], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # returns: dnsmasq.conf is rewritten later, here after
+                # SIM_SERVICE_DELAY of the backend's `sleep` calls (sleep is
+                # instant in the sim, so wall-clock delays would race the
+                # backend's wait loops on a fast machine).
+                with Locked():
+                    st = load()
+                    st["regen_after_sleeps"] = int(env("SERVICE_DELAY"))
+                    save(st)
             else:
                 dnsmasq_regen()
-        return 0
-    if name == "__regen_later":
-        time.sleep(float(args[0]))
-        dnsmasq_regen()
         return 0
     if name == "killall":
         if "amneziawg-go" in args:

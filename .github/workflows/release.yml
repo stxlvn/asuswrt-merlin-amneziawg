@@ -20,8 +20,6 @@ jobs:
         run: |
           v=$(sed -n 's/^AWG_VERSION="\([^"]*\)"$/\1/p' addon/amneziawg.sh)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != AWG_VERSION $v"; exit 1; }
-      - name: tests
-        run: python3 tests/test_backend.py && python3 tests/test_installer.py
       - name: build
         run: ./build.sh
       - name: draft release

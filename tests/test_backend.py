@@ -1158,7 +1158,7 @@ class TestDoH(Base):
         # The firmware's `service restart_dnsmasq` returns before rc rewrites
         # dnsmasq.conf; 2.1.1 checked the old file at once and gave up.
         r = self.doh_router()
-        self.save(r, extra={"SIM_SERVICE_DELAY": "2"})
+        self.save(r, extra={"SIM_SERVICE_DELAY": "3"})   # rc acts after 3 of the backend's `sleep 1`
         self.assertEqual(r.status()["doh_state"], "active", r.log())
         self.assertIn("servers-file=" + r.p["RUN_DIR"] + "/doh.servers", self.active_conf(r))
         self.assertNotIn("did not take", r.log())
