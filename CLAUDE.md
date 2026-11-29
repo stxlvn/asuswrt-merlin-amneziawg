@@ -37,7 +37,8 @@ Everything is built by one multi-stage `Dockerfile`; `./build.sh` runs it and th
   (tag + full commit SHA, checked after clone). Bump both repos together.
 - The package version is `AWG_VERSION` in `addon/amneziawg.sh` (single source: `build-ipk.sh` reads it,
   the release workflow checks that the tag matches it).
-- `.github/workflows/ci.yml`: shellcheck, page JS check, tests under dash and busybox, Docker build.
+- `.github/workflows/ci.yml`: Docker build only (the owner's choice, 2026-11-29): shellcheck, the page checks and the
+  test suites below are run locally before a push, not in CI.
   `.github/workflows/release.yml`: on tag `vX.Y.Z` builds and creates a DRAFT release with the ipks,
   `SHA256SUMS` and `install.sh`.
 
@@ -65,6 +66,12 @@ amng_custom merge + backgrounded service event + stock `parent.showLoading(actio
 backend's `cru` entries (`--cron-speed`), and has `/__sim/state`, `POST /__sim/env?K=V`, `POST /__sim/run?cmd=...`.
 Stock Merlin scripts are small stand-ins in `tests/webui/stock/`. It found the bare-`wait` hang in pre_resolve that
 the backend tests missed (their preresolve list was empty): drive real UI flows there before shipping page changes.
+
+The firmware's `service <event>` only queues the event for rc and returns at once, so `dnsmasq.conf` is rewritten
+after `service restart_dnsmasq` has returned: anything that checks the active conf after a restart must `wait_for` it
+(2.1.1's `doh_activate` checked at once and fell back to plain DNS on a real router). The simulator's `service` is synchronous unless
+`SIM_SERVICE_DELAY=<seconds>` is set; use it for such checks. On Windows run the tests with
+`AWG_TEST_SHELL='"C:/Program Files/Git/usr/bin/dash.exe"'` (a bare path with a space is split by shlex).
 
 The backend takes every path from the environment (`ADDON_DIR`, `AWG_DIR`, `SETTINGS`, `WWW_DIR`, `RUN_DIR`,
 `SYS_ROOT` for /proc, /dev, /etc and /tmp files, ...) so tests run it against a fake root; `AWG_SOURCE_ONLY=1`

@@ -1114,12 +1114,25 @@ class TestDoH(Base):
         self.assertIn("servers-file=/tmp/resolv.dnsmasq", self.active_conf(r))
         self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
 
-    def test_postconf_hook_missing_reverts(self):
-        r = self.doh_router()
-        os.remove(os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf"))
+    def test_custom_scripts_off_reverts(self):
+        r = self.doh_router(nvram={"jffs2_scripts": "0"})
         self.save(r)
         self.assertEqual(r.status()["doh_state"], "error")
         self.assertIn("did not take the encrypted DNS servers", r.log())
+        self.assertIn("Enable JFFS custom scripts", r.log())
+        self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
+
+    def test_hook_that_never_reaches_our_line_reverts(self):
+        r = self.doh_router()
+        hook = os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf")
+        text = r.read(hook)
+        with open(hook, "w", newline="\n") as f:
+            f.write(text.replace("#!/bin/sh\n", "#!/bin/sh\nexit 0\n", 1))
+        self.save(r)
+        self.assertEqual(r.status()["doh_state"], "error")
+        self.assertIn("did not take the encrypted DNS servers", r.log())
+        self.assertNotIn("Enable JFFS custom scripts", r.log())
+        self.assertIn("dnsmasq.postconf", r.log())
 
     def test_install_failure_keeps_normal_dns(self):
         r = self.doh_router()
@@ -1127,6 +1140,40 @@ class TestDoH(Base):
         self.assertEqual(r.status()["doh_state"], "error")
         self.assertIn("cannot install https-dns-proxy", r.log())
         self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
+
+    def test_install_failure_logs_opkg_errors_not_progress(self):
+        # 2.1.1 on a router: "cannot install https-dns-proxy: Configuring zlib.
+        # Configuring libopenssl." -- the last lines of opkg's output are its
+        # progress; its errors are further up.
+        r = self.doh_router()
+        self.save(r, extra={"SIM_OPKG_FAIL": "download"})
+        line = [l for l in r.log().splitlines() if "cannot install https-dns-proxy" in l][-1]
+        self.assertIn("Failed to download", line)
+        self.assertIn("Cannot install package https-dns-proxy", line)
+        self.assertNotIn("Configuring", line)
+        self.assertNotIn("Collected errors", line)
+        self.assertIn("opkg.log", line)
+
+    def test_activation_waits_for_the_async_dnsmasq_restart(self):
+        # The firmware's `service restart_dnsmasq` returns before rc rewrites
+        # dnsmasq.conf; 2.1.1 checked the old file at once and gave up.
+        r = self.doh_router()
+        self.save(r, extra={"SIM_SERVICE_DELAY": "2"})
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        self.assertIn("servers-file=" + r.p["RUN_DIR"] + "/doh.servers", self.active_conf(r))
+        self.assertNotIn("did not take", r.log())
+
+    def test_postconf_hook_missing_is_reinstalled(self):
+        r = self.doh_router()
+        hook = os.path.join(r.p["JFFS_SCRIPTS"], "dnsmasq.postconf")
+        with open(hook, "w", newline="\n") as f:
+            f.write("#!/bin/sh\n# another addon's hook\n")
+        self.save(r)
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        text = r.read(hook)
+        self.assertIn("another addon's hook", text)
+        self.assertIn("dnsmasq_postconf", text)
+        self.assertIn("dnsmasq.postconf hook was missing", r.log())
 
     def test_single_resolver_and_bad_url(self):
         r = self.doh_router(dict(DOH, awg_doh_url2="none", awg_doh_url="http://plain.example/dns-query",
@@ -1136,6 +1183,42 @@ class TestDoH(Base):
         self.assertEqual(doh["5153"]["url"], "https://cloudflare-dns.com/dns-query")   # default replaces the bad one
         self.assertEqual(doh["5153"]["bootstrap"], "9.9.9.9")
         self.assertEqual(r.log().count("bad resolver URL skipped"), 1, r.log())   # "none" is not a bad URL
+
+    # DoH-only (2.1.1): no server, DoH for the whole network
+    DOH_ONLY = {"awg_doh": "1", "awg_doh_url": "https://cloudflare-dns.com/dns-query", "awg_doh_url2": "none"}
+
+    def test_doh_only_save_says_what_happened(self):
+        r = self.doh_router(self.DOH_ONLY)
+        self.save(r)
+        op = r.status()["op"]
+        self.assertEqual((op["state"], r.status()["doh_state"]), ("done", "active"), r.log())
+        self.assertIn("DoH active", op["msg"])
+        self.assertFalse(os.path.exists(os.path.join(r.p["AWG_DIR"], "awg0.conf")))
+
+    def test_doh_only_failure_fails_the_save_and_unchanged_save_retries(self):
+        # 2.1.1 logged "DoH applied" after a failed install and an unchanged
+        # second save did not try again.
+        r = self.doh_router(self.DOH_ONLY)
+        self.save(r, extra={"SIM_OPKG_FAIL": "1"})
+        op = r.status()["op"]
+        self.assertEqual((op["state"], r.status()["doh_state"]), ("error", "error"), r.log())
+        self.assertIn("DoH failed", op["msg"])
+        self.assertIn("cannot install https-dns-proxy", op["msg"])
+        self.assertNotIn("DoH applied", r.log())
+        self.save(r, "t2")
+        op = r.status()["op"]
+        self.assertEqual((op["state"], r.status()["doh_state"]), ("done", "active"), r.log())
+
+    def test_unchanged_save_retries_a_failed_switch(self):
+        # Proxies running, but the switch failed: a save with the same
+        # settings used to return at once ("DoH applied") without trying.
+        r = self.doh_router(self.DOH_ONLY)
+        self.save(r, extra={"SIM_NVRAM_jffs2_scripts": "0"})
+        self.assertEqual(r.status()["doh_state"], "error", r.log())
+        self.assertTrue(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.wanted")))
+        self.save(r, "t2")
+        self.assertEqual(r.status()["doh_state"], "active", r.log())
+        self.assertEqual(r.status()["op"]["state"], "done")
 
     def test_disable_and_uninstall_restore_dns(self):
         r = self.doh_router()

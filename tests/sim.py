@@ -20,6 +20,14 @@ LOCK = os.path.join(SIM, "state.lock")
 CALLS = os.path.join(SIM, "calls.log")
 FIXTURES = os.environ.get("SIM_FIXTURES", "")
 
+# The router's tools print LF; Python on Windows would print CRLF, and the
+# backend's `[ "$(nvram_get_safe ntp_ready)" = 1 ]` then sees "1\r".
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(newline="\n")
+    except (AttributeError, ValueError):
+        pass
+
 BUILTIN = {
     "filter": ["INPUT", "FORWARD", "OUTPUT"],
     "mangle": ["PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"],
@@ -418,7 +426,8 @@ def dnsmasq_regen():
     with open(conf, "w", newline="\n") as f:
         f.write(base)
     hook = os.path.join(os.environ["JFFS_SCRIPTS"], "dnsmasq.postconf")
-    if os.path.exists(hook):
+    # Custom scripts only run with Administration > System > JFFS custom scripts on.
+    if os.path.exists(hook) and env("NVRAM_jffs2_scripts", "1") == "1":
         text = open(hook).read().replace("/jffs/addons/amneziawg/amneziawg.sh", env("SCRIPT"))
         tmp = os.path.join(SIM, "postconf.sh")
         with open(tmp, "w", newline="\n") as f:
@@ -481,6 +490,17 @@ def opkg(args):
     if args[:1] == ["install"] and args[1:2] == ["https-dns-proxy"]:
         if env("OPKG_FAIL") == "1":
             sys.stderr.write("Collected errors: * Unknown package 'https-dns-proxy'.\n")
+            return 255
+        if env("OPKG_FAIL") == "download":
+            # Like the real opkg with its output in a file: the errors (stderr,
+            # unbuffered) land above the buffered progress lines (stdout), whose
+            # last lines are the dependencies that did get configured.
+            sys.stderr.write("Collected errors:\n * opkg_download: Failed to download "
+                             "http://bin.entware.net/aarch64-k3.10/libcurl_8.23.0-1_aarch64-3.10.ipk, "
+                             "wget returned 4.\n * opkg_install_cmd: Cannot install package https-dns-proxy.\n")
+            sys.stderr.flush()
+            out("Installing https-dns-proxy (2026.05.06-1) to root...\nInstalling zlib (2.3.3-2) to root...\n"
+                "Installing libopenssl (3.5.9-3) to root...\nConfiguring zlib.\nConfiguring libopenssl.\n")
             return 255
         bindir = env("BINDIR")
         with open(os.path.join(bindir, "https-dns-proxy"), "w", newline="\n") as f:
@@ -552,7 +572,19 @@ def main():
         return 1
     if name == "service":
         if args == ["restart_dnsmasq"] and env("DNSMASQ_REGEN") == "1":
-            dnsmasq_regen()
+            if env("SERVICE_DELAY"):
+                # The firmware's `service` only queues the event for rc and
+                # returns: dnsmasq.conf is rewritten a little later.
+                import subprocess
+                subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "__regen_later",
+                                  env("SERVICE_DELAY")], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                dnsmasq_regen()
+        return 0
+    if name == "__regen_later":
+        time.sleep(float(args[0]))
+        dnsmasq_regen()
         return 0
     if name == "killall":
         if "amneziawg-go" in args:

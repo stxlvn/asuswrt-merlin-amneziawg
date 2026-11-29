@@ -8,7 +8,7 @@
 # to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="2.1.1"
+AWG_VERSION="2.1.2"
 REPO="stxlvn/asuswrt-merlin-amneziawg"
 
 : "${ADDON_DIR:=/jffs/addons/amneziawg}"
@@ -1337,21 +1337,36 @@ stubby_bin(){
     fi
 }
 
+# What went wrong in an opkg run, for the log. opkg's errors go to stderr,
+# unbuffered, while its progress (stdout) is flushed at exit, so in the file
+# the errors sit ABOVE the "Configuring <dependency>." lines: the tail of the
+# file says nothing (2.1.1 logged "Configuring zlib. Configuring libopenssl.").
+opkg_errors(){ # opkg_errors <log>
+    # (progress lines are skipped: package names like libgpg-error match too)
+    _oe=$(grep -iE 'error|cannot|fail|unknown package|no space|not enough|clash|mismatch|incompatible|wants to install|lock' "$1" 2>/dev/null |
+        grep -vE '^(Configuring|Installing|Downloading|Upgrading|Removing|Updated) ' |
+        grep -viE '^ *collected errors: *$' | sed 's/^ *\* *//' | tail -n 3 | tr '\n' ' ')
+    [ -n "$_oe" ] || _oe=$(tail -n 2 "$1" 2>/dev/null | tr '\n' ' ')
+    printf '%s(full log: %s)' "$_oe" "$1"
+}
+
 doh_install(){
+    DOH_ERR=""
     if [ "$(sdns_proto)" = dot ]; then
         [ -n "$(stubby_bin)" ] && return 0
-        have opkg || { log_msg "ERROR: DoT needs stubby (not in this firmware) or Entware"; return 1; }
+        have opkg || { DOH_ERR="DoT needs stubby (not in this firmware) or Entware"; log_msg "ERROR: $DOH_ERR"; return 1; }
         doh_state_set install
         status_write
         log_msg "DoT: installing stubby from Entware..."
         opkg install stubby > "$RUN_DIR/opkg.log" 2>&1 ||
             { opkg update >> "$RUN_DIR/opkg.log" 2>&1; opkg install stubby >> "$RUN_DIR/opkg.log" 2>&1; }
         [ -n "$(stubby_bin)" ] && return 0
-        log_msg "ERROR: DoT: cannot install stubby: $(tail -n 2 "$RUN_DIR/opkg.log" 2>/dev/null | tr '\n' ' ')"
+        DOH_ERR="cannot install stubby: $(opkg_errors "$RUN_DIR/opkg.log")"
+        log_msg "ERROR: DoT: $DOH_ERR"
         return 1
     fi
     have "$DOH_BIN" && return 0
-    have opkg || { log_msg "ERROR: DoH needs Entware (opkg not found)"; return 1; }
+    have opkg || { DOH_ERR="DoH needs Entware (opkg not found)"; log_msg "ERROR: $DOH_ERR"; return 1; }
     doh_state_set install
     status_write
     log_msg "DoH: installing $DOH_BIN from Entware..."
@@ -1360,7 +1375,8 @@ doh_install(){
         opkg install "$DOH_BIN" >> "$RUN_DIR/opkg.log" 2>&1
     fi
     if ! have "$DOH_BIN"; then
-        log_msg "ERROR: DoH: cannot install $DOH_BIN: $(tail -n 2 "$RUN_DIR/opkg.log" 2>/dev/null | tr '\n' ' ')"
+        DOH_ERR="cannot install $DOH_BIN: $(opkg_errors "$RUN_DIR/opkg.log")"
+        log_msg "ERROR: DoH: $DOH_ERR"
         return 1
     fi
     log_msg "DoH: $DOH_BIN installed"
@@ -1588,6 +1604,21 @@ doh_reachable(){
 }
 
 doh_conf_applied(){ grep -qF "servers-file=$DOH_SERVERS" "$DNSMASQ_ACTIVE_CONF" 2>/dev/null; }
+doh_conf_gone(){ ! doh_conf_applied; }
+
+# Our line in /jffs/scripts/dnsmasq.postconf (another addon may rewrite that file).
+postconf_hook_ok(){ grep -qF "amneziawg.sh dnsmasq_postconf" "$JFFS_SCRIPTS/dnsmasq.postconf" 2>/dev/null; }
+
+# Why dnsmasq came up without the encrypted DNS servers, for the log.
+doh_postconf_problem(){
+    if [ "$(nvram_get_safe jffs2_scripts)" != 1 ]; then
+        echo "custom scripts are off: Administration > System > 'Enable JFFS custom scripts and configs'"
+    elif ! postconf_hook_ok; then
+        echo "our line is missing in $JFFS_SCRIPTS/dnsmasq.postconf"
+    else
+        echo "$JFFS_SCRIPTS/dnsmasq.postconf stops before our line, or another script there rewrites servers-file="
+    fi
+}
 
 doh_in_use(){ [ -f "$DOH_ACTIVE" ] || [ -f "$DOH_VPN" ]; }
 doh_active_state(){ [ -f "$DOH_ACTIVE" ] && echo active || echo active_vpn; }
@@ -1597,6 +1628,7 @@ doh_deactivate(){
     if [ -f "$DOH_ACTIVE" ]; then
         rm -f "$DOH_ACTIVE"
         dnsmasq_restart_idle
+        wait_for 10 doh_conf_gone   # `service` returns before rc has restarted dnsmasq
         dns_intercept_apply
         log_msg "$(sdns_name): dnsmasq is back on the normal DNS servers"
     fi
@@ -1610,10 +1642,22 @@ doh_deactivate(){
 
 # Scope "whole network": switch dnsmasq to the proxies, check names resolve.
 doh_activate(){
+    if ! postconf_hook_ok; then
+        log_msg "WARNING: $(sdns_name): the dnsmasq.postconf hook was missing (another addon rewrote the file?), adding it again"
+        hooks_install
+    fi
     touch "$DOH_ACTIVE"
     dnsmasq_restart_idle
+    # The firmware's `service` only queues the restart for rc and returns:
+    # wait for the new dnsmasq.conf (2.1.1 checked the old one and gave up).
+    if ! wait_for 10 doh_conf_applied; then
+        log_msg "WARNING: $(sdns_name): dnsmasq has not picked up the encrypted DNS servers yet, restarting it again"
+        dnsmasq_restart_idle
+        wait_for 10 doh_conf_applied
+    fi
     if ! doh_conf_applied; then
-        log_msg "ERROR: $(sdns_name): dnsmasq did not take the encrypted DNS servers (Administration > System > 'Enable JFFS custom scripts and configs'?), staying on the normal DNS"
+        DOH_ERR="dnsmasq did not take the encrypted DNS servers ($(doh_postconf_problem)), staying on the normal DNS"
+        log_msg "ERROR: $(sdns_name): $DOH_ERR"
         doh_deactivate
         doh_state_set error
         return 1
@@ -1698,7 +1742,8 @@ doh_apply(){
     doh_all && [ "$(nvram_get_safe dnspriv_enable)" = 1 ] &&
         log_msg "WARNING: $(sdns_name): the firmware's DNS-over-TLS is on too; it is not used while this covers the whole network (WAN > DNS Privacy Protocol: None)"
     if ! doh_proxy_start; then
-        log_msg "ERROR: $(sdns_name): no usable server"
+        DOH_ERR="no usable server"
+        log_msg "ERROR: $(sdns_name): $DOH_ERR"
         doh_state_set error
         return 1
     fi
@@ -1713,12 +1758,23 @@ doh_apply(){
     return 0
 }
 
-# Save from the web UI: touch DoH only when its settings changed.
+# Save from the web UI: touch DoH only when its settings changed, or when it
+# is not working (a save is the user's "try again"; 2.1.1 skipped it).
 doh_apply_if_changed(){
     if doh_enabled && [ -f "$DOH_WANTED" ] && [ "$(doh_cfg)" = "$(cat "$DOH_CFG" 2>/dev/null)" ]; then
-        return 0
+        case "$(cat "$DOH_STATE" 2>/dev/null)" in active|active_vpn|time) return 0 ;; esac
     fi
     doh_apply
+}
+
+# One line on where encrypted DNS stands after a save; status 1 if it failed.
+doh_save_summary(){
+    case "$(cat "$DOH_STATE" 2>/dev/null)" in
+        active|active_vpn) echo "$(sdns_name) active" ;;
+        time) echo "$(sdns_name) waits for the router clock (NTP)" ;;
+        fallback|starting) echo "$(sdns_name) servers not answering yet, normal DNS for now (retry every 2 min)" ;;
+        *) echo "$(sdns_name) failed: ${DOH_ERR:-see the log above}"; return 1 ;;
+    esac
 }
 
 # Cron every 2 minutes while DoH is on.
@@ -1753,7 +1809,9 @@ do_doh_check(){
     elif doh_in_use; then
         if [ -f "$DOH_ACTIVE" ] && ! doh_conf_applied; then
             log_msg "WARNING: $(sdns_name): dnsmasq lost the encrypted DNS servers (another dnsmasq.postconf?), restarting dnsmasq"
+            postconf_hook_ok || hooks_install
             dnsmasq_restart_idle
+            wait_for 10 doh_conf_applied
         fi
         if doh_reachable; then
             echo 0 > "$DOH_FAILS"
@@ -2939,9 +2997,17 @@ do_saveconf(){
     doh_apply_if_changed
     tun_select t0
     if ! server_configured && ! iface_exists; then
-        log_msg "No server configured: settings saved$(doh_enabled && echo ', DoH applied')"
+        # DoH-only setup: encrypted DNS is all this save does, so its result
+        # is the result of the save (2.1.1 said "DoH applied" after a failure).
+        _src=0
+        if doh_enabled; then
+            _dsum=$(doh_save_summary) || _src=1
+            log_msg "No server configured: settings saved, $_dsum"
+        else
+            log_msg "No server configured: settings saved"
+        fi
         lock_release
-        return 0
+        return $_src
     fi
     gen_config
     _rc=$?
