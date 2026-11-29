@@ -1,0 +1,26 @@
+/* Stand-in for Merlin's index_style.css + form_style.css (web UI simulator; not Merlin's file).
+   Only enough to make addon pages readable and the loading popup look and stack like the real one
+   (.popup_bg is absolute with z-index 9999 in 3004.388). */
+body { margin: 0; background: #1b2427; color: #fff; font-family: Verdana, Arial, sans-serif; font-size: 12px; }
+a { color: #93E7FF; }
+.content { width: 1050px; margin: 10px auto; }
+.sim-banner { background: #2b373b; padding: 10px 20px; font-weight: bold; letter-spacing: .5px; }
+.sim-menu div { padding: 8px 12px; background: #2b373b; margin-bottom: 2px; }
+.sim-menu div.on, .sim-tabs span.on { background: #4d595d; color: #FFCC00; }
+.sim-tabs span { display: inline-block; padding: 6px 12px; background: #2b373b; margin-right: 2px; }
+.sim-footer { text-align: center; color: #666; padding: 12px; font-size: 11px; }
+.FormTable, .FormTable_table { border-collapse: collapse; background: #2f3a3e; width: 100%; }
+.FormTable thead td, .FormTable_table thead td { background: #92a0a5; color: #000; font-weight: bold; padding: 4px 8px; }
+.FormTable th { background: #4d595d; color: #fff; text-align: left; font-weight: normal; padding: 6px 8px; border: 1px solid #222; }
+.FormTable td, .FormTable_table td { padding: 6px 8px; border: 1px solid #222; }
+.input_option, .input_15_table, .input_20_table, .input_25_table, .input_32_table, textarea {
+    background: #576d73; color: #fff; border: 1px solid #929ea1; padding: 2px 4px; }
+.button_gen { background: #2f3a3e; color: #fff; border: 1px solid #93E7FF; border-radius: 3px; padding: 4px 14px; cursor: pointer; }
+.button_gen:disabled { opacity: .4; }
+.popup_bg { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 9999;
+    background-color: rgba(68, 79, 83, 0.9); visibility: hidden; }
+.loadingBlock { opacity: .9; border-radius: 10px; width: 400px; font-size: 20px; color: #fff; font-weight: bolder;
+    background-color: #000; position: absolute; left: 50%; margin-left: -200px; top: 0; z-index: 200; }
+.sim-spinner { width: 28px; height: 28px; border: 4px solid #555; border-top-color: #93E7FF; border-radius: 50%;
+    animation: sim-spin .9s linear infinite; margin: 0 auto; }
+@keyframes sim-spin { to { transform: rotate(360deg); } }

@@ -521,6 +521,34 @@ class TestTunnel(Base):
         self.assertFalse(r.status()["running"])  # manual start rolled back
         self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "wanted")))
 
+    def test_status_link_is_decided_on_the_router(self):
+        r = self.started()
+        self.assertIn("awg_status", r.state()["cron"])          # refreshed every minute
+        s = r.status()
+        self.assertEqual(s["link"], "up")
+        self.assertLessEqual(s["handshake_age"], 10)
+        r.run("status_refresh", extra={"SIM_HS_AGE": "500"})     # server gone: no handshake comes
+        self.assertEqual(r.status()["link"], "down")
+        self.assertTrue([c for c in r.calls() if c.startswith("ping") and "awg0" in c])
+        r.run("stop")
+        self.assertNotIn("awg_status", r.state()["cron"])
+        self.assertEqual(r.status()["link"], "")
+
+    def test_status_refresh_nudges_an_idle_tunnel(self):
+        r = self.started()
+        # idle, no keepalive: the last handshake is old, but the server answers
+        r.run("status_refresh", extra={"SIM_HS_AGE": "500", "SIM_PING_HANDSHAKES": "1", "SIM_PING_RC": "1"})
+        self.assertEqual(r.status()["link"], "up")
+
+    def test_long_rekey_after_time_is_not_a_dead_tunnel(self):
+        # AWG 3.0 RekeyAfterTime up to 300 s: a 250 s old handshake is normal
+        r = self.started({"awg_rekey_after": "200-300"})
+        r.run("status_refresh", extra={"SIM_HS_AGE": "250"})
+        self.assertEqual(r.status()["link"], "up")
+        r.reset_calls()
+        r.run("watchdog", extra={"SIM_HS_AGE": "250", "SIM_PING_RC": "1"})   # ICMP filtered
+        self.assertFalse([c for c in r.calls() if c.startswith("amneziawg-go")], r.log())
+
     def test_watchdog_keeps_healthy_tunnel(self):
         r = self.started()
         r.reset_calls()
@@ -670,6 +698,19 @@ class TestDoH(Base):
         if not WIN:   # Git for Windows cannot clear the x bit
             self.assertFalse(os.access(os.path.join(r.p["OPT_DIR"], "etc", "init.d", "S09https-dns-proxy"), os.X_OK))
 
+    def test_save_with_domain_lists_does_not_hang(self):
+        # pre_resolve used a bare `wait`, which also waited for the DoH respawn
+        # loops started by the same save: found in tests/webui, the popup never closed.
+        settings = dict(DOH, awg_default_policy="vpn_geo", awg_geosite_services="youtube")
+        r = self.doh_router(settings)
+        r.run("update_geo")
+        r.run("start", extra=REGEN)
+        self.assertTrue(os.path.getsize(os.path.join(r.p["RUN_DIR"], "preresolve.txt")) > 0)
+        p = subprocess.run(SHELL + [fwd(SCRIPT), "service_event", "start", "awgsaveconf_h1"],
+                           env=r.env(REGEN), capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, r.log())
+        self.assertEqual((r.status()["op"]["state"], r.status()["doh_state"]), ("done", "active"), r.log())
+
     def test_firmware_regeneration_keeps_doh(self):
         r = self.doh_router()
         self.save(r)
@@ -739,13 +780,13 @@ class TestDoH(Base):
         self.assertFalse(os.path.exists(os.path.join(r.p["RUN_DIR"], "doh.active")))
 
     def test_single_resolver_and_bad_url(self):
-        r = self.doh_router(dict(DOH, awg_doh_url2="", awg_doh_url="http://plain.example/dns-query",
+        r = self.doh_router(dict(DOH, awg_doh_url2="none", awg_doh_url="http://plain.example/dns-query",
                                  awg_doh_bootstrap="9.9.9.9, bad"))
         self.save(r)
         doh = self.wait_proxies(r, ["5153"])
         self.assertEqual(doh["5153"]["url"], "https://cloudflare-dns.com/dns-query")   # default replaces the bad one
         self.assertEqual(doh["5153"]["bootstrap"], "9.9.9.9")
-        self.assertIn("bad resolver URL skipped", r.log())
+        self.assertEqual(r.log().count("bad resolver URL skipped"), 1, r.log())   # "none" is not a bad URL
 
     def test_disable_and_uninstall_restore_dns(self):
         r = self.doh_router()

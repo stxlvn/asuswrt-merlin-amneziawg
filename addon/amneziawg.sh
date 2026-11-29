@@ -800,15 +800,24 @@ dnsmasq_include_set(){ # 1|0
     return 0
 }
 
+# Waits for its own lookups only: a bare `wait` also waits for every other
+# background child of this shell, e.g. the DoH respawn loops a save has just
+# started, which never end (a save with DoH + GeoSite domains hung forever).
 pre_resolve(){
     [ -s "$PRERESOLVE_LIST" ] || return 0
-    _n=0
+    _n=0 _pids=""
     while read -r _d; do
         nslookup "$_d" 127.0.0.1 >/dev/null 2>&1 &
+        _pids="$_pids $!"
         _n=$((_n + 1))
-        [ $((_n % 10)) -eq 0 ] && wait
+        if [ $((_n % 10)) -eq 0 ]; then
+            # shellcheck disable=SC2086
+            wait $_pids
+            _pids=""
+        fi
     done < "$PRERESOLVE_LIST"
-    wait
+    # shellcheck disable=SC2086
+    [ -z "$_pids" ] || wait $_pids
     log_msg "Pre-resolved $_n domains into the ipset"
 }
 
@@ -890,8 +899,9 @@ doh_urls(){
 }
 
 doh_urls_check(){
+    # "none" = the page's explicit "no secondary server"
     for _du in "$(setting awg_doh_url)" "$(setting awg_doh_url2)"; do
-        [ -z "$_du" ] || is_doh_url "$_du" || log_msg "WARNING: DoH: bad resolver URL skipped: $_du"
+        [ -z "$_du" ] || [ "$_du" = none ] || is_doh_url "$_du" || log_msg "WARNING: DoH: bad resolver URL skipped: $_du"
     done
 }
 
@@ -1647,6 +1657,10 @@ tunnel_up(){
     flush_conntrack
     touch "$WANTED_FLAG"
     cru a awg_watchdog "*/5 * * * * $SELF watchdog"
+    # The page only reads the status file: keep it current while the tunnel
+    # runs (2.0.0-2.0.1 rewrote it on operations only, so a working tunnel
+    # showed "no connection to the server" 3 minutes after the start).
+    cru a awg_status "* * * * * $SELF status_refresh"
     log_msg "Tunnel started"
     return 0
 }
@@ -1687,11 +1701,22 @@ probe_target(){
         }'
 }
 
-# Alive = a handshake in the last 3 minutes. Pings only nudge a handshake
+# Seconds a working tunnel can go without a new handshake. WireGuard rekeys
+# every REKEY_AFTER_TIME (120 s; in AWG 3.0 RekeyAfterTime, a range, so the
+# upper bound counts), plus slack for the handshake itself. A fixed 180 s
+# took configs with a longer RekeyAfterTime for dead tunnels.
+hs_limit(){
+    _hl=$(setting awg_rekey_after | tr -d ' \r')
+    _hl=${_hl##*-}
+    is_uint "$_hl" 65535 && [ "$_hl" -ge 120 ] || _hl=120
+    echo $((_hl + 60))
+}
+
+# Alive = a handshake within hs_limit. Pings only nudge a handshake
 # for idle tunnels: some servers filter ICMP, so a lost ping alone must
 # never count as a dead tunnel (older versions restarted on one lost ping).
 tunnel_alive(){
-    _age=$(handshake_age) && [ "$_age" -le 180 ] && return 0
+    _age=$(handshake_age) && [ "$_age" -le "$(hs_limit)" ] && return 0
     _t=$(probe_target)
     if [ -n "$_t" ]; then
         ping -c 2 -W 3 -I "$IFACE" "$_t" >/dev/null 2>&1 && return 0
@@ -1745,6 +1770,7 @@ do_stop(){
     tunnel_down
     rm -f "$WANTED_FLAG"
     cru d awg_watchdog 2>/dev/null
+    cru d awg_status 2>/dev/null
     cru d awg_geo_update 2>/dev/null
     lock_release
     status_write
@@ -1800,8 +1826,11 @@ do_boot(){
 do_watchdog(){
     if [ ! -f "$WANTED_FLAG" ]; then
         cru d awg_watchdog 2>/dev/null
+        cru d awg_status 2>/dev/null
         return 0
     fi
+    # tunnels started by <= 2.0.1 have no status refresh yet
+    cru a awg_status "* * * * * $SELF status_refresh"
     lock_busy && return 0
     log_trim
     _why=""
@@ -1817,6 +1846,25 @@ do_watchdog(){
     _tail=$(tail -n 3 "$DAEMON_LOG" 2>/dev/null | tr '\n' ' ')
     [ -n "$_tail" ] && log_msg "WATCHDOG: last daemon output: $_tail"
     do_restart auto
+}
+
+# Cron every minute while the tunnel runs. An idle tunnel (no traffic, no
+# keepalive) makes no handshakes, so a stale one only means "idle": one
+# ping through the tunnel makes WireGuard handshake, and the next refresh
+# shows the real state. A dead server never answers the handshake.
+do_status_refresh(){
+    if [ ! -f "$WANTED_FLAG" ]; then
+        cru d awg_status 2>/dev/null
+        return 0
+    fi
+    if iface_exists && ! lock_busy; then
+        _age=$(handshake_age) || _age=999999
+        if [ "$_age" -gt "$(hs_limit)" ]; then
+            _t=$(probe_target)
+            [ -n "$_t" ] && ping -c 1 -W 1 -I "$IFACE" "$_t" >/dev/null 2>&1
+        fi
+    fi
+    status_write
 }
 
 # Save from the web UI. Restarts the tunnel when the WireGuard config,
@@ -1916,11 +1964,19 @@ EOF
 status_write(){
     [ -d "$WWW_DIR" ] || mkdir -p "$WWW_DIR" 2>/dev/null || return 0
     [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
-    _running=false _dump="" _addr=""
+    _running=false _dump="" _addr="" _link="" _hs_age=-1
     if iface_exists; then
         _running=true
         _dump=$("$AWG_BIN" show "$IFACE" dump 2>/dev/null)
         _addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{ print $2; exit }')
+        # Decided here, on the router's clock: the page compared the
+        # browser's clock with a handshake time from a file nobody refreshed.
+        _link=down
+        if _hs_age=$(handshake_age); then
+            [ "$_hs_age" -le "$(hs_limit)" ] && _link=up
+        else
+            _hs_age=-1
+        fi
     fi
     GEO_CIDRS="" DOMAINS="" DEVICES=""
     # shellcheck disable=SC1090
@@ -1933,6 +1989,9 @@ status_write(){
     _now=$(date +%s)
     {
         printf 'r\trunning\t%s\n' "$_running"
+        printf 's\tlink\t%s\n' "$_link"
+        printf 'r\thandshake_age\t%s\n' "$_hs_age"
+        printf 'r\tupdated\t%s\n' "$_now"
         printf 's\tversion\t%s\n' "$AWG_VERSION"
         printf 's\tinterface_addr\t%s\n' "$_addr"
         printf 's\tdefault_policy\t%s\n' "$(setting awg_default_policy)"
@@ -2192,6 +2251,7 @@ main(){
         check_update)     check_update ;;
         update)           do_update ;;
         watchdog)         do_watchdog ;;
+        status_refresh)   do_status_refresh ;;
         install_page)     do_install_page ;;
         mount_ui)         do_mount_ui ;;
         uninstall)        do_uninstall "$2" ;;

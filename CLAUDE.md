@@ -57,7 +57,14 @@ python3 tests/check_portability.py # constructs Merlin's ash lacks (command -v, 
 python3 tests/check_page.py      # node --check on the page's inline JS
 node tests/page_logic.js         # page logic under a DOM stub (import, save, I1-I5 migration)
 AWG_TEST_SHELL="busybox sh" python3 tests/test_backend.py   # closest to the router
+python3 tests/webui/server.py    # web UI simulator: real page + real backend on tests/sim.py, http://127.0.0.1:8088/
 ```
+
+`tests/webui/server.py` emulates Merlin's httpd for the page (get_custom_settings/nvram_get, POST start_apply.htm ->
+amng_custom merge + backgrounded service event + stock `parent.showLoading(action_wait, "waiting")`), crond for the
+backend's `cru` entries (`--cron-speed`), and has `/__sim/state`, `POST /__sim/env?K=V`, `POST /__sim/run?cmd=...`.
+Stock Merlin scripts are small stand-ins in `tests/webui/stock/`. It found the bare-`wait` hang in pre_resolve that
+the backend tests missed (their preresolve list was empty): drive real UI flows there before shipping page changes.
 
 The backend takes every path from the environment (`ADDON_DIR`, `AWG_DIR`, `SETTINGS`, `WWW_DIR`, `RUN_DIR`,
 `SYS_ROOT` for /proc, /dev, /etc and /tmp files, ...) so tests run it against a fake root; `AWG_SOURCE_ONLY=1`

@@ -346,6 +346,7 @@ def awg(st, args):
             host = "203.0.113.5"
         hs_age = env("HS_AGE", "5")
         hs = 0 if hs_age == "never" else int(time.time()) - int(hs_age)
+        hs = max(hs, st.get("hs_nudged", 0))
         if what == "latest-handshakes":
             out("%s\t%d\n" % (pub, hs))
         elif what == "endpoints":
@@ -503,6 +504,13 @@ def main():
         out(v + "\n")
         return 0
     if name == "ping":
+        # A packet into the tunnel makes WireGuard handshake (if the server
+        # answers), whether or not the ICMP echo itself comes back.
+        if env("PING_HANDSHAKES") == "1" and "awg0" in args:
+            with Locked():
+                st = load()
+                st["hs_nudged"] = int(time.time())
+                save(st)
         return int(env("PING_RC", "0"))
     if name == "pidof":
         if args[0] == "amneziawg-go":

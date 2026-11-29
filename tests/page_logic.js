@@ -40,7 +40,7 @@ function makeEnv(settings) {
         location: {reload() { ctx.reloads++; }},
     };
     const fn = new Function(...Object.keys(ctx), js +
-        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, updateDohStatus, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
+        '\nreturn {parseConfig, saveSettings, loadSettings, cmpVersion, normBool, awgAction, lastLogLine, dohPresetChanged, updateDohStatus, updateStatusUI, custom_settings: (custom_settings = arguments[arguments.length - 1], custom_settings), get cs(){ return custom_settings; }};');
     const api = fn(...Object.values(ctx), settings || {});
     // stubs for functions defined in Merlin's own scripts / not under test
     return {api, ctx, el};
@@ -164,8 +164,9 @@ function makeEnv(settings) {
     assert.strictEqual(ctx.alerts.length, 0, ctx.alerts.join());
     const saved = JSON.parse(el('amng_custom').value);
     assert.strictEqual(saved.awg_doh, '1');
+    assert.strictEqual(saved.awg_doh_all, '0');           // DoH for VPN only unless asked
     assert.strictEqual(saved.awg_doh_url, 'https://dns.example.com:8443/dns-query');
-    assert.strictEqual(saved.awg_doh_url2, '');
+    assert.strictEqual(saved.awg_doh_url2, 'none');   // explicit: an empty value may not survive httpd
     assert.strictEqual(saved.awg_doh_bootstrap, '9.9.9.9,1.1.1.1');
     // reloaded: a saved empty secondary stays empty, a custom URL shows "custom"
     ({api, el} = makeEnv(saved));
@@ -179,6 +180,25 @@ function makeEnv(settings) {
     api.updateDohStatus({doh_state: 'fallback', dot_enabled: false});
     assert.match(el('doh_state').textContent, /обычный DNS/);
     assert.strictEqual(el('doh_dot_warn').style.display, 'none');
+}
+
+// --- status badge: decided by the router (link), never by the browser clock
+{
+    const {api, el} = makeEnv({});
+    const base = {running: true, version: '2.0.2', awg_protocol: '2.0', peers: [{handshake_ts: 1}], log: ''};
+    api.updateStatusUI(Object.assign({}, base, {link: 'up'}));          // ts 1 = 1970: ignored
+    assert.match(el('awg_badge').innerHTML, /Подключено/);
+    assert.strictEqual(el('awg_link_hint').style.display, 'none');
+    assert.match(el('awg_info').innerHTML, /Протокол конфига: AmneziaWG 2\.0/);
+    api.updateStatusUI(Object.assign({}, base, {link: 'nodata'}));
+    assert.match(el('awg_badge').innerHTML, /трафик не идёт/);
+    assert.match(el('awg_link_hint').textContent, /S3\/S4 или H3\/H4.*AmneziaWG 2\.0/);
+    api.updateStatusUI(Object.assign({}, base, {link: 'down'}));
+    assert.match(el('awg_badge').innerHTML, /Нет связи с сервером/);
+    assert.match(el('awg_link_hint').textContent, /AmneziaWG 2\.0/);
+    api.updateStatusUI(Object.assign({}, base, {running: false, link: ''}));
+    assert.match(el('awg_badge').innerHTML, /Остановлен/);
+    assert.strictEqual(el('awg_link_hint').style.display, 'none');
 }
 
 // --- load: legacy blob fills I fields; new keys win over it

@@ -219,7 +219,12 @@ python3 tests/test_backend.py     # backend against a simulated iptables/ipset/i
 python3 tests/test_installer.py   # installer against stubbed opkg/curl/nvram
 python3 tests/check_page.py       # web page JavaScript syntax
 node tests/page_logic.js          # page config import, save and settings migration
+python3 tests/webui/server.py     # the page in a browser: http://127.0.0.1:8088/ (httpd + router simulator)
 ```
+
+`tests/webui/server.py` serves the real page the way Merlin's httpd does, takes its forms (`start_apply.htm`,
+`amng_custom`) and runs the real backend on the same router simulator the tests use, cron included. Scenarios are
+switched with `POST /__sim/env` (e.g. `SIM_HS_AGE=500`: the server stopped answering).
 
 CI runs them under `dash` and under `busybox sh` with busybox applets (as on the router), plus `shellcheck`.
 

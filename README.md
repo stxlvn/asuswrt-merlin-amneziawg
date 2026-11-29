@@ -228,7 +228,12 @@ python3 tests/test_backend.py     # бэкенд против симулятор
 python3 tests/test_installer.py   # установщик против заглушек opkg/curl/nvram
 python3 tests/check_page.py       # синтаксис JavaScript страницы
 node tests/page_logic.js          # импорт конфига, сохранение и миграция настроек на странице
+python3 tests/webui/server.py     # страница в браузере: http://127.0.0.1:8088/ (симулятор httpd + роутера)
 ```
+
+`tests/webui/server.py` отдаёт настоящую страницу так, как это делает httpd Merlin, принимает её формы
+(`start_apply.htm`, `amng_custom`) и запускает настоящий бэкенд на том же симуляторе роутера, что и тесты, вместе
+с cron. Сценарии переключаются через `POST /__sim/env` (например `SIM_HS_AGE=500` -- сервер перестал отвечать).
 
 CI гоняет тесты под `dash` и под `busybox sh` с busybox-утилитами (как на роутере), плюс `shellcheck`.
 

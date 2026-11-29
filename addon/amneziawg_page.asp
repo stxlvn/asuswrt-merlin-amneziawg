@@ -140,6 +140,7 @@ var DOH_STATES = {
     time: 'Ждём синхронизации времени роутера (NTP), до этого работает обычный DNS',
     starting: 'Запускается...',
     active: 'Работает',
+    active_vpn: 'Работает для VPN',
     fallback: 'DoH-серверы не отвечают: временно обычный DNS провайдера, повтор каждые 2 минуты',
     error: 'Ошибка, используется обычный DNS. Подробности в журнале ниже'
 };
@@ -349,10 +350,13 @@ function loadSettings(){
     }
     document.getElementById('default_policy').value = custom_settings.awg_default_policy || 'direct';
     document.getElementById('awg_autostart').checked = (custom_settings.awg_autostart !== '0');
-    // DoH: never saved = the defaults; a saved empty secondary = none
+    // DoH: never saved = the defaults. "No secondary" is stored as 'none',
+    // not as '': whether httpd keeps a key with an empty value is unknown.
     document.getElementById('awg_doh').checked = (custom_settings.awg_doh === '1');
+    document.getElementById('awg_doh_all').checked = (custom_settings.awg_doh_all === '1');
     if(!custom_settings.awg_doh_url) setVal('awg_doh_url', DOH_DEFAULT_URL);
-    if(custom_settings.awg_doh_url2 === undefined) setVal('awg_doh_url2', DOH_DEFAULT_URL2);
+    if(!custom_settings.awg_doh_url2) setVal('awg_doh_url2', DOH_DEFAULT_URL2);
+    else if(custom_settings.awg_doh_url2 === 'none') setVal('awg_doh_url2', '');
     syncDohPreset(1);
     syncDohPreset(2);
     updateDohVisibility();
@@ -413,9 +417,9 @@ function updateDohStatus(s){
     var st = s.doh_state || 'off';
     var el = document.getElementById('doh_state');
     var txt = st === 'off' ? '' : (DOH_STATES[st] || st);
-    if(st === 'active' && s.doh_urls) txt += ': ' + s.doh_urls;
+    if((st === 'active' || st === 'active_vpn') && s.doh_urls) txt += ': ' + s.doh_urls;
     el.textContent = txt;
-    el.style.color = st === 'active' ? '#5cb85c' : (st === 'fallback' || st === 'error' ? '#f66' : '#888');
+    el.style.color = (st === 'active' || st === 'active_vpn') ? '#5cb85c' : (st === 'fallback' || st === 'error' ? '#f66' : '#888');
     document.getElementById('doh_dot_warn').style.display = (on && s.dot_enabled) ? '' : 'none';
 }
 
@@ -439,6 +443,8 @@ function saveSettings(){
     custom_settings.awg_default_policy = document.getElementById('default_policy').value;
     custom_settings.awg_autostart = document.getElementById('awg_autostart').checked ? '1' : '0';
     custom_settings.awg_doh = document.getElementById('awg_doh').checked ? '1' : '0';
+    custom_settings.awg_doh_all = document.getElementById('awg_doh_all').checked ? '1' : '0';
+    if(!custom_settings.awg_doh_url2) custom_settings.awg_doh_url2 = 'none';
     custom_settings.awg_clients = serializeClients();
     custom_settings.awg_geosite_services = document.getElementById('awg_geosite_services').value;
     custom_settings.awg_geoip_services = document.getElementById('awg_geoip_services').value;
@@ -668,9 +674,23 @@ function updateStatusUI(s){
         currentVersion = s.version;
         document.getElementById('awg_version_info').textContent = 'v' + s.version;
     }
-    var hsTs = s.peers && s.peers[0] ? s.peers[0].handshake_ts : 0;
-    var fresh = hsTs && (Date.now() / 1000 - hsTs) < 180;
-    if(s.running && fresh){
+    // The router decides (its own clock, threshold from RekeyAfterTime) and
+    // refreshes the status every minute. The browser's clock is not used:
+    // comparing it with a handshake time from a stale file showed "no
+    // connection" for working tunnels.
+    var fresh = s.link === 'up';
+    var hint = '';
+    var proto = s.awg_protocol ? 'AmneziaWG ' + s.awg_protocol : 'AmneziaWG';
+    if(s.running && s.link === 'nodata'){
+        // A handshake proves only S1/S2, H1/H2 and I1-I5; the data packets use S3/S4 and H3/H4.
+        badge.className = 'awg-status connecting';
+        badge.innerHTML = '&#9679; Рукопожатие есть, трафик не идёт';
+        hint = 'Сервер отвечает на рукопожатие, но данные через туннель не проходят. Обычно не совпадают S3/S4 или H3/H4, ' +
+            'либо на сервере другая версия AmneziaWG (конфиг рассчитан на ' + proto + ').';
+        document.getElementById('btn_start').style.display = 'none';
+        document.getElementById('btn_stop').style.display = '';
+        document.getElementById('btn_restart').style.display = '';
+    } else if(s.running && fresh){
         badge.className = 'awg-status running';
         badge.innerHTML = '&#9679; Подключено';
         document.getElementById('btn_start').style.display = 'none';
@@ -680,6 +700,8 @@ function updateStatusUI(s){
         // Interface is up but there is no recent handshake with the server
         badge.className = 'awg-status connecting';
         badge.innerHTML = '&#9679; Нет связи с сервером';
+        hint = 'Сервер не отвечает на рукопожатие. Проверьте адрес сервера и ключи. Конфиг рассчитан на ' + proto +
+            ': версия AmneziaWG на сервере и параметры Jc, Jmin, Jmax, S1-S4, H1-H4, I1-I5 должны совпадать с сервером.';
         document.getElementById('btn_start').style.display = 'none';
         document.getElementById('btn_stop').style.display = '';
         document.getElementById('btn_restart').style.display = '';
@@ -691,8 +713,13 @@ function updateStatusUI(s){
         document.getElementById('btn_restart').style.display = 'none';
     }
 
+    var hintEl = document.getElementById('awg_link_hint');
+    hintEl.textContent = hint;
+    hintEl.style.display = hint ? '' : 'none';
+
     info.innerHTML = '';
     if(s.interface_addr) info.innerHTML += 'Адрес: ' + escHtml(s.interface_addr) + '<br>';
+    if(s.awg_protocol) info.innerHTML += 'Протокол конфига: ' + escHtml(proto) + '<br>';
     if(s.public_key) info.innerHTML += 'Публичный ключ: ' + escHtml(s.public_key.substring(0,12)) + '...<br>';
     if(s.listen_port) info.innerHTML += 'Порт прослушивания: ' + escHtml(s.listen_port) + '<br>';
 
@@ -1019,6 +1046,7 @@ function initTagList(fieldId, opts){
                         <input type="button" id="btn_start" class="button_gen awg-btn" value="Запустить" onclick="awgAction('awgstart');">
                         <input type="button" id="btn_stop" class="button_gen awg-btn" value="Остановить" style="display:none;" onclick="awgAction('awgstop');">
                         <input type="button" id="btn_restart" class="button_gen awg-btn" value="Перезапустить" style="display:none;" onclick="awgAction('awgrestart');">
+                        <div id="awg_link_hint" style="display:none; font-size:11px; color:#fc0; margin-top:6px;"></div>
                     </td>
                 </tr>
                 <tr>
@@ -1314,15 +1342,26 @@ function initTagList(fieldId, opts){
 
                 <!-- ==================== DoH ==================== -->
                 <table width="100%" border="1" cellpadding="4" cellspacing="0" class="FormTable" style="margin-top:8px;">
-                <thead><tr><td colspan="2">DNS через HTTPS (DoH) — для всей сети</td></tr></thead>
+                <thead><tr><td colspan="2">DNS через HTTPS (DoH)</td></tr></thead>
                 <tr>
                     <th width="35%">DoH</th>
                     <td>
-                        <label><input type="checkbox" id="awg_doh" onchange="updateDohVisibility();"> DNS-запросы роутера и всех устройств — через HTTPS</label>
+                        <label><input type="checkbox" id="awg_doh" onchange="updateDohVisibility();"> Включить</label>
+                        <div style="color:#666; font-size:11px; margin-top:3px;">
+                            Домены из VPN-списков и устройства с политикой «VPN (всё)» резолвятся через HTTPS:
+                            провайдер не видит эти запросы и не может подменить ответ заглушкой.
+                        </div>
                         <div id="doh_state" style="font-size:11px; margin-top:3px; color:#888;"></div>
                         <div id="doh_dot_warn" style="display:none; font-size:11px; margin-top:3px; color:#fc0;">
                             Включён стоковый DNS-over-TLS (WAN &gt; DNS Privacy Protocol). Пока включён DoH, он не используется — его можно выключить.
                         </div>
+                    </td>
+                </tr>
+                <tr class="doh_row">
+                    <th>Сеть вне VPN</th>
+                    <td>
+                        <label><input type="checkbox" id="awg_doh_all"> Применить DoH и для сети вне VPN</label>
+                        <div style="color:#666; font-size:11px; margin-top:3px;">Весь DNS роутера и всех устройств, в том числе при остановленном туннеле.</div>
                     </td>
                 </tr>
                 <tr class="doh_row">
@@ -1361,6 +1400,7 @@ function initTagList(fieldId, opts){
                         <div style="color:#666; font-size:11px; margin-top:3px;">
                             При первом включении из Entware ставится https-dns-proxy. Если DoH-серверы не отвечают,
                             роутер временно вернётся на обычный DNS и будет проверять их каждые 2 минуты.
+                            Без галочки «вне VPN» DoH работает, пока запущен туннель.
                             Устройства, которым DNS Director или VPN-клиент роутера назначает свой DNS, идут мимо DoH.
                         </div>
                     </td>
