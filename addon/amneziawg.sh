@@ -2768,8 +2768,8 @@ conns_write(){
         fi
     } | awk -v ta="$_ta" -v lan="$_lan" -v rtr="$_rtr" -v now="$(date +%s)" '
         function ip2n(ip,   o) { split(ip, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
-        function inlan(ip,   i, p, m) {
-            for (i = 1; i <= nl; i++) { split(L[i], p, "/"); m = 2 ^ (32 - p[2]); if (int(ip2n(ip) / m) == int(ip2n(p[1]) / m)) return 1 }
+        function inlan(ip,   i, j, p, m) {
+            for (i = 1; i <= nl; i++) { split(L[i], p, "/"); m = 1; for (j = p[2]; j < 32; j++) m *= 2; if (int(ip2n(ip) / m) == int(ip2n(p[1]) / m)) return 1 }
             return 0
         }
         function esc(s) { gsub(/[\\"]/, "", s); gsub(/\t/, " ", s); return s }

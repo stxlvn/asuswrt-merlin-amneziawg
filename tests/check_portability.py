@@ -6,6 +6,8 @@ the CI machines have the applets/builtins the router lacks. Each rule below
 was a real failure on a router (or a known busybox gap):
   - `id`: no applet on Merlin ("sh: id: not found", RT-AX58U, 3004.388.12)
   - `command -v`: builtin missing, every lookup fails ("curl not found", same router)
+  - awk `^`/`**` and math functions: BusyBox awk built without math support
+    rejects the whole program ("Math support is not compiled in")
   - `which`, `local`, `[[`, `source`, `sort -s`, tr classes, `echo -e`, `$'..'`
 """
 import os
@@ -25,6 +27,7 @@ RULES = [
     (r"\btr\s+(-\w+\s+)?['\"]?\[:", "busybox tr character classes corrupted data before"),
     (r"\becho\s+-e\b", "`echo -e`: use printf"),
     (r"(^|\s)\$'[^']*\\", "bash $'...' strings"),
+    (r"[\w)\]]\s*(\^|\*\*)\s*[\w(]|\b(sqrt|exp|log|sin|cos|atan2)\(", "awk power/math needs math support BusyBox may lack"),
 ]
 
 bad = 0
