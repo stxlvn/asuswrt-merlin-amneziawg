@@ -488,8 +488,13 @@ function validateConf(get){
     return '';
 }
 
+// No server at all: a DoH-only setup (the backend then applies DoH to the whole network)
+function serverEmpty(){
+    return !getVal('awg_privatekey') && !getVal('awg_peer_pubkey') && !getVal('awg_peer_endpoint');
+}
+
 function validateForm(){
-    var cerr = validateConf(getVal);
+    var cerr = serverEmpty() && !extraTunnels.length ? '' : validateConf(getVal);
     if(cerr) return cerr;
     var terr = validateTunnels();
     if(terr) return terr;
@@ -552,6 +557,12 @@ function updateDohVisibility(){
     }
     var names = document.querySelectorAll('.doh_proto_name');
     for(var j = 0; j < names.length; j++) names[j].textContent = dot ? 'DoT' : 'DoH';
+    var all = document.getElementById('awg_doh_all'), solo = serverEmpty();
+    if(solo && !all.disabled) all.setAttribute('data-saved', all.checked ? '1' : '0');
+    if(!solo && all.disabled) all.checked = all.getAttribute('data-saved') === '1';
+    if(solo) all.checked = true;
+    all.disabled = solo;
+    document.getElementById('doh_solo_note').style.display = solo ? '' : 'none';
 }
 function updateDohStatus(s){
     var on = document.getElementById('awg_doh').checked;
@@ -584,7 +595,8 @@ function saveSettings(){
     custom_settings.awg_default_policy = document.getElementById('default_policy').value;
     custom_settings.awg_autostart = document.getElementById('awg_autostart').checked ? '1' : '0';
     custom_settings.awg_doh = document.getElementById('awg_doh').checked ? '1' : '0';
-    custom_settings.awg_doh_all = document.getElementById('awg_doh_all').checked ? '1' : '0';
+    var dohAll = document.getElementById('awg_doh_all');
+    custom_settings.awg_doh_all = (dohAll.disabled ? dohAll.getAttribute('data-saved') === '1' : dohAll.checked) ? '1' : '0';
     custom_settings.awg_dns_proto = document.getElementById('awg_dns_proto').value;
     if(!custom_settings.awg_doh_url2) custom_settings.awg_doh_url2 = 'none';
     if(!custom_settings.awg_dot_server2) custom_settings.awg_dot_server2 = 'none';
@@ -1552,6 +1564,7 @@ function parseConfig(text){
     for(k in CONF_PEER_KEYS) setVal(CONF_PEER_KEYS[k], '');
     for(k in r.fields) setVal(k, r.fields[k]);
     renderTunnelRows();
+    updateDohVisibility();
     var note = r.unknown.length ? '\n\nНе используются роутером: ' + r.unknown.join(', ') : '';
     alert('Конфиг импортирован. Проверьте поля и нажмите «Применить».' + note);
 }
@@ -1826,7 +1839,7 @@ function initTagList(fieldId, opts){
                 <thead><tr><td colspan="2">Интерфейс</td></tr></thead>
                 <tr>
                     <th width="35%">Приватный ключ</th>
-                    <td><input type="password" class="input_32_table" id="awg_privatekey" maxlength="64" autocomplete="off"></td>
+                    <td><input type="password" class="input_32_table" id="awg_privatekey" oninput="updateDohVisibility();" maxlength="64" autocomplete="off"></td>
                 </tr>
                 <tr>
                     <th>Адрес</th>
@@ -1851,7 +1864,7 @@ function initTagList(fieldId, opts){
                 <thead><tr><td colspan="2">Пир</td></tr></thead>
                 <tr>
                     <th width="35%">Публичный ключ</th>
-                    <td><input type="text" class="input_32_table" id="awg_peer_pubkey" maxlength="64"></td>
+                    <td><input type="text" class="input_32_table" id="awg_peer_pubkey" oninput="updateDohVisibility();" maxlength="64"></td>
                 </tr>
                 <tr>
                     <th>Общий ключ (PSK)</th>
@@ -1859,7 +1872,7 @@ function initTagList(fieldId, opts){
                 </tr>
                 <tr>
                     <th>Адрес сервера</th>
-                    <td><input type="text" class="input_25_table" id="awg_peer_endpoint" maxlength="64" placeholder="server.example.com:51820"></td>
+                    <td><input type="text" class="input_25_table" id="awg_peer_endpoint" oninput="updateDohVisibility();" maxlength="64" placeholder="server.example.com:51820"></td>
                 </tr>
                 <tr>
                     <th>Разрешённые IP</th>
@@ -2324,6 +2337,7 @@ function initTagList(fieldId, opts){
                     <th>Сеть вне VPN</th>
                     <td>
                         <label><input type="checkbox" id="awg_doh_all"> Применить <span class="doh_proto_name">DoH</span> и для сети вне VPN</label>
+                        <div id="doh_solo_note" style="display:none; font-size:11px; margin-top:3px; color:#fc0;">Сервер VPN не указан: <span class="doh_proto_name">DoH</span> работает для всей сети без туннеля.</div>
                         <div style="color:#666; font-size:11px; margin-top:3px;">Весь DNS роутера и всех устройств, в том числе при остановленном туннеле. DNS-запросы устройств перехватываются роутером, даже если у устройства указан свой DNS-сервер.</div>
                     </td>
                 </tr>
@@ -2402,7 +2416,7 @@ function initTagList(fieldId, opts){
                         <div style="color:#666; font-size:11px; margin-top:3px;">
                             Для DoH при первом включении из Entware ставится https-dns-proxy. Если серверы не отвечают,
                             роутер временно вернётся на обычный DNS и будет проверять их каждые 2 минуты.
-                            Без галочки «вне VPN» DoH работает, пока запущен туннель.
+                            Без галочки «вне VPN» DoH работает, пока запущен туннель. Без сервера VPN (только DoH) — для всей сети.
                             Устройства, которым DNS Director или VPN-клиент роутера назначает свой DNS, идут мимо DoH.
                         </div>
                     </td>

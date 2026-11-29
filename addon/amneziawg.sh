@@ -8,7 +8,7 @@
 # to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="2.1.0"
+AWG_VERSION="2.1.1"
 REPO="stxlvn/asuswrt-merlin-amneziawg"
 
 : "${ADDON_DIR:=/jffs/addons/amneziawg}"
@@ -1309,7 +1309,9 @@ doh_bootstrap(){
 
 sdns_proto(){ [ "$(setting awg_dns_proto)" = dot ] && echo dot || echo doh; }
 sdns_name(){ [ "$(sdns_proto)" = dot ] && echo DoT || echo DoH; }
-doh_all(){ [ "$(setting awg_doh_all)" = 1 ]; }   # scope: the whole network, not only the VPN part
+# No server at all (DoH-only setup): there is no VPN part, so DoH covers the whole network.
+server_configured(){ [ -n "$(setting awg_privatekey)$(setting awg_peer_pubkey)$(setting awg_peer_endpoint)" ]; }
+doh_all(){ [ "$(setting awg_doh_all)" = 1 ] || ! server_configured; }   # scope: the whole network, not only the VPN part
 
 # DoT servers: "IP#TLS-name" or a name (looked up through the bootstrap DNS).
 is_dot_server(){ printf '%s' "$1" | grep -qE '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+#[A-Za-z0-9.-]+|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)$'; }
@@ -2754,8 +2756,8 @@ do_boot(){
             status_write
         ) </dev/null >/dev/null 2>&1 &
     fi
-    if [ "$(setting awg_autostart)" = 0 ]; then
-        log_msg "Autostart disabled"
+    if [ "$(setting awg_autostart)" = 0 ] || ! server_configured; then
+        if server_configured; then log_msg "Autostart disabled"; else log_msg "No server configured, the tunnel is not started"; fi
         status_write
         return 0
     fi
@@ -2936,6 +2938,11 @@ do_saveconf(){
     # DoH is independent of the tunnel config: apply it even when that is bad.
     doh_apply_if_changed
     tun_select t0
+    if ! server_configured && ! iface_exists; then
+        log_msg "No server configured: settings saved$(doh_enabled && echo ', DoH applied')"
+        lock_release
+        return 0
+    fi
     gen_config
     _rc=$?
     _changed=$CONFIG_CHANGED
