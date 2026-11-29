@@ -386,7 +386,7 @@ def doh_proxy(args):
         st = load()
         kills = st.get("doh_kills", 0)
         st.setdefault("doh", {})[port] = {"url": args[args.index("-r") + 1],
-                                          "bootstrap": args[args.index("-b") + 1]}
+                                          "bootstrap": args[args.index("-b") + 1], "pid": os.getpid()}
         save(st)
     gen = open(wanted).read() if os.path.exists(wanted) else None
     for _ in range(600):
@@ -397,7 +397,8 @@ def doh_proxy(args):
             break
     with Locked():
         st = load()
-        st.get("doh", {}).pop(port, None)
+        if st.get("doh", {}).get(port, {}).get("pid") == os.getpid():
+            st["doh"].pop(port)
         save(st)
     return 0
 
@@ -439,7 +440,7 @@ def stubby(args):
     with Locked():
         st = load()
         kills = st.get("doh_kills", 0)
-        st.setdefault("doh", {})[port] = {"stubby": list(zip(ups, names))}
+        st.setdefault("doh", {})[port] = {"stubby": list(zip(ups, names)), "pid": os.getpid()}
         save(st)
     gen = open(wanted).read() if os.path.exists(wanted) else None
     for _ in range(600):
@@ -449,7 +450,8 @@ def stubby(args):
             break
     with Locked():
         st = load()
-        st.get("doh", {}).pop(port, None)
+        if st.get("doh", {}).get(port, {}).get("pid") == os.getpid():
+            st["doh"].pop(port)
         save(st)
     return 0
 

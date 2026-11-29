@@ -1316,7 +1316,7 @@ doh_switch(){
         doh_state_set fallback
         return 1
     fi
-    if ! wait_for 5 doh_listening; then
+    if ! wait_for 10 doh_listening; then
         log_msg "WARNING: $(sdns_name): the local proxy is not listening yet (retry every 2 min)"
         doh_state_set starting
         return 1

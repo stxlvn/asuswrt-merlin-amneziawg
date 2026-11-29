@@ -88,7 +88,8 @@ def main():
             page = browser.new_page()
             page.on("dialog", lambda d: d.accept())   # the page's confirm() before save/start
             page.goto(srv.url + "/user3.asp")
-            badge = lambda: page.locator("#awg_badge").inner_text()
+            # text_content, not inner_text: the badge is CSS text-transform: uppercase
+            badge = lambda: page.locator("#awg_badge").text_content()
 
             # 1. A working tunnel stays "connected" past the old 3-minute mark (the status file
             #    is refreshed by cron; 2.0.1 compared the browser clock with a stale file).
@@ -114,7 +115,7 @@ def main():
             page.click("#btn_apply")
             wait_until(lambda: page.evaluate("document.getElementById('Loading').style.visibility") == "visible",
                        20, "the loading popup")
-            title = page.locator("#proceeding_main_txt").inner_text()
+            title = page.locator("#proceeding_main_txt").text_content()
             assert title == "Сохранение настроек", title
             assert page.locator(".awg-modal-overlay").count() == 0, "own modal is back"
             seen = []
@@ -131,7 +132,7 @@ def main():
 
             # 4. After the reload: DoH working for the VPN part (the default scope), op done,
             #    still connected.
-            wait_until(lambda: page.locator("#doh_state").inner_text().startswith("Работает для VPN"), 30, "DoH working")
+            wait_until(lambda: page.locator("#doh_state").text_content().startswith("Работает для VPN"), 30, "DoH working")
             s = srv.status()
             assert (s["op"]["name"], s["op"]["state"], s["doh_state"]) == ("save", "done", "active_vpn"), s
             wait_until(lambda: "Подключено" in badge(), 30, "Подключено after save")
