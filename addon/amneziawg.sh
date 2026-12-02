@@ -8,7 +8,7 @@
 # to run this script against stubbed router commands.
 # =============================================================
 
-AWG_VERSION="2.1.2"
+AWG_VERSION="2.1.3"
 REPO="stxlvn/asuswrt-merlin-amneziawg"
 
 : "${ADDON_DIR:=/jffs/addons/amneziawg}"
@@ -2986,11 +2986,17 @@ do_status_refresh(){
 # Save from the web UI. Restarts the tunnel when the WireGuard config,
 # address or MTU changed (older versions only rewrote the file and left the
 # running tunnel on the old keys); otherwise just re-applies routing.
-do_saveconf(){
-    # httpd writes custom_settings.txt in several passes; wait for the key
-    # we need, then one more tick against a half-written later key.
-    wait_for 5 sh -c "grep -q '^awg_privatekey ' '$SETTINGS'"
+# httpd writes custom_settings.txt in several passes; wait for a key every
+# save writes, then one more tick against a half-written later key. The page
+# always writes awg_doh ("0"/"1"); a DoH-only setup has no awg_privatekey
+# (an empty value is dropped), which cost 2.1.1 the full 5 s on every save.
+settings_settle(){
+    wait_for 5 grep -qE '^awg_(privatekey|doh) ' "$SETTINGS"
     sleep 1
+}
+
+do_saveconf(){
+    settings_settle
     settings_reload
     lock_acquire || return 1
     # DoH is independent of the tunnel config: apply it even when that is bad.

@@ -1195,6 +1195,16 @@ class TestDoH(Base):
         self.assertIn("DoH active", op["msg"])
         self.assertFalse(os.path.exists(os.path.join(r.p["AWG_DIR"], "awg0.conf")))
 
+    def test_doh_only_save_does_not_wait_for_a_private_key(self):
+        # 2.1.1 waited 5 s for awg_privatekey on every save; a DoH-only setup has none.
+        def sleeps(settings):
+            r = self.router(settings)
+            r.fn("settings_settle")
+            return r.calls().count("sleep 1")
+        self.assertEqual(sleeps(self.DOH_ONLY), 1)            # only the extra tick
+        self.assertEqual(sleeps(dict(BASE, awg_doh="0")), 1)
+        self.assertEqual(sleeps({"awg_autostart": "1"}), 6)   # nothing of a save yet: up to 5 s
+
     def test_doh_only_failure_fails_the_save_and_unchanged_save_retries(self):
         # 2.1.1 logged "DoH applied" after a failed install and an unchanged
         # second save did not try again.

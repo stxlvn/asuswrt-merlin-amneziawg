@@ -42,7 +42,7 @@ Other ARM Merlin routers should also work.
 - **GeoSite domain routing** -- domain lists via [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) + dnsmasq ipset
 - **Custom domains & IPs** -- manual domain and CIDR entries
 - **DNS interception** -- forces DNS through dnsmasq, blocks DoH/DoT for reliable geo routing
-- **DNS over HTTPS for the whole network** -- the router's and every device's DNS goes out over HTTPS (the firmware only has DoT), with a secondary server and a fall back to plain DNS while DoH is unreachable
+- **DNS over HTTPS for the whole network** -- the router's and every device's DNS goes out over HTTPS (the firmware only has DoT), with a secondary server and a fall back to plain DNS while DoH is unreachable; works without a VPN server too
 - **MSS clamping** -- automatic TCP MSS fix for tunnel traffic
 - **Auto-update** -- daily cron for geo list refresh
 - **IPv6 leak guard** -- IPv6 does not bypass the tunnel for VPN-policy devices
@@ -245,6 +245,26 @@ devices (and the domain routing), but its upstreams become local `https-dns-prox
   not through dnsmasq itself). Two misses in a row: back to plain DNS for now; DoH comes back when they answer again.
 - Devices that DNS Director or a router VPN client points at other DNS servers bypass dnsmasq and therefore DoH.
 
+#### DoH only, no VPN
+
+A VPN server is optional. With the private key, the peer public key and the server address empty, the settings are
+saved without them, DoH (or DoT) covers the whole network and the tunnel is not started, neither at boot nor by hand.
+"Apply to the network outside the VPN too" is then checked and greyed out. The save popup shows the result: DoH
+active, waiting for the clock (NTP), servers not answering yet, or DoH failed (the save then ends with an error, and
+saving again retries).
+
+#### If DoH does not come up
+
+The reason is in the save popup and in `/tmp/amneziawg/amneziawg.log`:
+
+- `cannot install https-dns-proxy: ...` -- opkg could not install the package. The message carries opkg's error
+  lines, the full output is in `/tmp/amneziawg/opkg.log` (for example a failed download from the Entware server, or
+  no space left on the Entware partition). After a temporary failure, just save again.
+- `dnsmasq did not take the encrypted DNS servers (...)` -- dnsmasq came back without the addon's servers. The
+  reason is in brackets: custom scripts are off (Administration > System > "Enable JFFS custom scripts and
+  configs"), the addon's line is missing in `/jffs/scripts/dnsmasq.postconf` (the addon adds it back itself), or that
+  hook never reaches it, e.g. an earlier `exit`.
+
 ### Encrypted DNS scope and DoT
 
 Protocol: **DoH** (through `https-dns-proxy`) or **DoT** (an own stubby on 127.0.0.1:5153, the firmware's or
@@ -313,6 +333,7 @@ CI runs them under `dash` and under `busybox sh` with busybox applets (as on the
 /jffs/addons/amneziawg/amneziawg.sh update     # update to the latest release
 awg show                                       # tunnel state
 cat /tmp/amneziawg/amneziawg.log               # addon log
+cat /tmp/amneziawg/opkg.log                    # opkg output of the https-dns-proxy / stubby install
 ```
 
 ## How to uninstall
